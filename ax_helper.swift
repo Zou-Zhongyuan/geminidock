@@ -1536,6 +1536,167 @@ func pressNextModelAndWait(_ axApp: AXUIElement, nextItem: AXUIElement, prevMode
     return cur
 }
 
+func isAutoStrongestToken(_ target: String) -> Bool {
+    let t = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return ["strongest", "auto-strongest", "best", "latest", "auto", "最强", "最新最强", "自动最强"].contains(t)
+}
+
+func containsWordOrPhrase(_ text: String, _ token: String) -> Bool {
+    let lowered = text.lowercased()
+    let tok = token.lowercased()
+    guard !tok.isEmpty else { return false }
+    if tok.unicodeScalars.contains(where: { !$0.isASCII }) {
+        return lowered.contains(tok)
+    }
+    let pattern = "(?<![a-z0-9])" + NSRegularExpression.escapedPattern(for: tok) + "(?![a-z0-9])"
+    return lowered.range(of: pattern, options: .regularExpression) != nil
+}
+
+func isSmallModelName(_ rawName: String) -> Bool {
+    let s = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !s.isEmpty else { return false }
+    let tokens = [
+        "flash-lite", "flash_lite", "nano", "micro", "mini", "lite",
+        "haiku", "flash", "fast", "quick", "small", "light",
+        "hydrogen", "helium",
+        "快速", "极速", "轻量", "基础", "精简", "氢", "氦"
+    ]
+    return tokens.contains { containsWordOrPhrase(s, $0) }
+}
+
+// 完整 1-118 元素周期表中英文原子序数映射，覆盖 Google Gemini 元素代号命名体系及未来更新
+private let PERIODIC_ELEMENTS: [(num: Int, en: String, zh: String)] = [
+    (1, "hydrogen", "氢"), (2, "helium", "氦"), (3, "lithium", "锂"), (4, "beryllium", "铍"),
+    (5, "boron", "硼"), (6, "carbon", "碳"), (7, "nitrogen", "氮"), (8, "oxygen", "氧"),
+    (9, "fluorine", "氟"), (10, "neon", "氖"), (11, "sodium", "钠"), (12, "magnesium", "镁"),
+    (13, "aluminum", "铝"), (14, "silicon", "硅"), (15, "phosphorus", "磷"), (16, "sulfur", "硫"),
+    (17, "chlorine", "氯"), (18, "argon", "氩"), (19, "potassium", "钾"), (20, "calcium", "钙"),
+    (21, "scandium", "钪"), (22, "titanium", "钛"), (23, "vanadium", "钒"), (24, "chromium", "铬"),
+    (25, "manganese", "锰"), (26, "iron", "铁"), (27, "cobalt", "钴"), (28, "nickel", "镍"),
+    (29, "copper", "铜"), (30, "zinc", "锌"), (31, "gallium", "镓"), (32, "germanium", "锗"),
+    (33, "arsenic", "砷"), (34, "selenium", "硒"), (35, "bromine", "溴"), (36, "krypton", "氪"),
+    (37, "rubidium", "铷"), (38, "strontium", "锶"), (39, "yttrium", "钇"), (40, "zirconium", "锆"),
+    (41, "niobium", "铌"), (42, "molybdenum", "钼"), (43, "technetium", "锝"), (44, "ruthenium", "钌"),
+    (45, "rhodium", "铑"), (46, "palladium", "钯"), (47, "silver", "银"), (48, "cadmium", "镉"),
+    (49, "indium", "铟"), (50, "tin", "锡"), (51, "antimony", "锑"), (52, "tellurium", "碲"),
+    (53, "iodine", "碘"), (54, "xenon", "氙"), (55, "cesium", "铯"), (56, "barium", "钡"),
+    (57, "lanthanum", "镧"), (58, "cerium", "铈"), (59, "praseodymium", "镨"), (60, "neodymium", "钕"),
+    (61, "promethium", "钷"), (62, "samarium", "钐"), (63, "europium", "铕"), (64, "gadolinium", "钆"),
+    (65, "terbium", "铽"), (66, "dysprosium", "镝"), (67, "holmium", "钬"), (68, "erbium", "铒"),
+    (69, "thulium", "铥"), (70, "ytterbium", "镱"), (71, "lutetium", "镥"), (72, "hafnium", "铪"),
+    (73, "tantalum", "钽"), (74, "tungsten", "钨"), (75, "rhenium", "铼"), (76, "osmium", "锇"),
+    (77, "iridium", "铱"), (78, "platinum", "铂"), (79, "gold", "金"), (80, "mercury", "汞"),
+    (81, "thallium", "铊"), (82, "lead", "铅"), (83, "bismuth", "铋"), (84, "polonium", "钋"),
+    (85, "astatine", "砹"), (86, "radon", "氡"), (87, "francium", "钫"), (88, "radium", "镭"),
+    (89, "actinium", "锕"), (90, "thorium", "钍"), (91, "protactinium", "镤"), (92, "uranium", "铀"),
+    (93, "neptunium", "镎"), (94, "plutonium", "钚"), (95, "americium", "镅"), (96, "curium", "锔"),
+    (97, "berkelium", "锫"), (98, "californium", "锎"), (99, "einsteinium", "锿"), (100, "fermium", "镄"),
+    (101, "mendelevium", "钔"), (102, "nobelium", "锘"), (103, "lawrencium", "铹"), (104, "rutherfordium", "𬬻"),
+    (105, "dubnium", "𬭊"), (106, "seaborgium", "𬭳"), (107, "bohrium", "𬭛"), (108, "hassium", "𬭶"),
+    (109, "meitnerium", "鿏"), (110, "darmstadtium", "𫟼"), (111, "roentgenium", "𬬭"), (112, "copernicium", "鿔"),
+    (113, "nihonium", "鉨"), (114, "flerovium", "𫓧"), (115, "moscovium", "镆"), (116, "livermorium", "𫟷"),
+    (117, "tennessine", "鿬"), (118, "oganesson", "鿫"),
+]
+
+func elementAtomicNumber(_ rawName: String) -> Int? {
+    let s = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !s.isEmpty else { return nil }
+    var best: Int? = nil
+    for item in PERIODIC_ELEMENTS {
+        let en = item.en.trimmingCharacters(in: .whitespacesAndNewlines)
+        if containsWordOrPhrase(s, en) || containsWordOrPhrase(s, item.zh) {
+            if best == nil || item.num > best! {
+                best = item.num
+            }
+        }
+    }
+    if containsWordOrPhrase(s, "aluminium") { best = max(best ?? 0, 13) }
+    if containsWordOrPhrase(s, "sulphur") { best = max(best ?? 0, 16) }
+    if containsWordOrPhrase(s, "caesium") { best = max(best ?? 0, 55) }
+    return best
+}
+
+func extractModelVersionScore(_ rawName: String) -> Int {
+    let s = rawName.lowercased()
+    guard let re = try? NSRegularExpression(pattern: "(?<![a-z0-9])([0-9]{1,2})(?:\\.([0-9]{1,2}))?(?![a-z0-9])") else {
+        return 0
+    }
+    let ns = s as NSString
+    let matches = re.matches(in: s, range: NSRange(location: 0, length: ns.length))
+    var best = 0
+    for m in matches {
+        let majorStr = ns.substring(with: m.range(at: 1))
+        guard let major = Int(majorStr), major >= 1 && major <= 20 else { continue }
+        var minor = 0
+        if m.range(at: 2).location != NSNotFound,
+           let parsedMinor = Int(ns.substring(with: m.range(at: 2))) {
+            minor = min(parsedMinor, 9)
+        }
+        let score = major * 100 + minor * 10
+        if score > best { best = score }
+    }
+    return best
+}
+
+func scoreModelStrength(_ rawName: String) -> Int {
+    let s = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if s.isEmpty { return -10_000 }
+    var score = 0
+
+    if let z = elementAtomicNumber(s) {
+        score += z * 12
+        if z <= 2 { score -= 600 }
+    }
+
+    if containsWordOrPhrase(s, "flash-lite") || containsWordOrPhrase(s, "flash_lite") {
+        score -= 950
+    } else if containsWordOrPhrase(s, "nano") || containsWordOrPhrase(s, "micro") || containsWordOrPhrase(s, "mini") || containsWordOrPhrase(s, "lite") || containsWordOrPhrase(s, "haiku") {
+        score -= 850
+    } else if containsWordOrPhrase(s, "flash") || containsWordOrPhrase(s, "fast") || containsWordOrPhrase(s, "quick") || containsWordOrPhrase(s, "small") || containsWordOrPhrase(s, "light") || s.contains("快速") || s.contains("极速") || s.contains("轻量") || s.contains("基础") || s.contains("精简") {
+        score -= 550
+    }
+    if containsWordOrPhrase(s, "hydrogen") || s.contains("氢") {
+        score -= 300
+    } else if containsWordOrPhrase(s, "helium") || s.contains("氦") {
+        score -= 150
+    }
+
+    if containsWordOrPhrase(s, "ultra") { score += 700 }
+    if containsWordOrPhrase(s, "deep think") || containsWordOrPhrase(s, "deepthink") || s.contains("深度思考") { score += 650 }
+    if containsWordOrPhrase(s, "pro") { score += 450 }
+    if containsWordOrPhrase(s, "thinking") || containsWordOrPhrase(s, "reasoning") || s.contains("思考") || s.contains("推理") { score += 350 }
+    if containsWordOrPhrase(s, "max") || s.contains("旗舰") || s.contains("高级") { score += 300 }
+
+    score += extractModelVersionScore(s)
+
+    if containsWordOrPhrase(s, "xhigh") || s.contains("超高") {
+        score += 40
+    } else if containsWordOrPhrase(s, "high") || s.contains("高") {
+        score += 30
+    } else if containsWordOrPhrase(s, "medium") || s.contains("中") {
+        score += 15
+    } else if containsWordOrPhrase(s, "low") || s.contains("低") {
+        score -= 20
+    }
+
+    return score
+}
+
+func pickStrongestModel(_ models: [String]) -> String? {
+    var bestModel: String? = nil
+    var bestScore = Int.min
+    for m in models {
+        let trimmed = m.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { continue }
+        let sc = scoreModelStrength(trimmed)
+        if bestModel == nil || sc > bestScore {
+            bestModel = trimmed
+            bestScore = sc
+        }
+    }
+    return bestModel
+}
+
 func selectModelIfNeeded(
     _ axApp: AXUIElement,
     targetModel: String
@@ -1545,23 +1706,27 @@ func selectModelIfNeeded(
     if target.isEmpty {
         return (true, startModel, false, [], nil)
     }
-    if !startModel.isEmpty && modelMatches(startModel, target: target) {
+    let wantStrongest = isAutoStrongestToken(target)
+    if !wantStrongest && !startModel.isEmpty && modelMatches(startModel, target: target) {
         return (true, startModel, false, [], nil)
     }
     guard let nextItem = findNextModelMenuItem(axApp) else {
+        if wantStrongest && !startModel.isEmpty {
+            return (true, startModel, false, [startModel], nil)
+        }
         return (false, startModel, false, [], "未在 Gemini 菜单栏找到「下一个模型 / Next Model」菜单项")
     }
     var seen: [String] = []
     if !startModel.isEmpty { seen.append(startModel) }
     var cur = startModel
     var matched = false
-    for _ in 0..<8 {
+    for _ in 0..<12 {
         let nxt = pressNextModelAndWait(axApp, nextItem: nextItem, prevModel: cur)
         cur = nxt
         if !nxt.isEmpty && !seen.contains(nxt) {
             seen.append(nxt)
         }
-        if !nxt.isEmpty && modelMatches(nxt, target: target) {
+        if !wantStrongest && !nxt.isEmpty && modelMatches(nxt, target: target) {
             matched = true
             break
         }
@@ -1569,9 +1734,31 @@ func selectModelIfNeeded(
             break
         }
     }
+    if wantStrongest {
+        guard let best = pickStrongestModel(seen) else {
+            return (false, cur, false, seen, "未能枚举到任何可用模型")
+        }
+        if cur != best {
+            for _ in 0..<12 where cur != best {
+                let nxt = pressNextModelAndWait(axApp, nextItem: nextItem, prevModel: cur)
+                if nxt == cur || nxt.isEmpty { break }
+                cur = nxt
+            }
+        }
+        return (cur == best, cur, cur != startModel, seen, cur == best ? nil : "枚举到最强模型「\(best)」，但切回失败，当前为「\(cur)」")
+    }
     if !matched {
-        // 恢复原模型，避免残留状态变更
-        for _ in 0..<8 where !startModel.isEmpty && cur != startModel {
+        if !isSmallModelName(target), let fallback = pickStrongestModel(seen) {
+            if cur != fallback {
+                for _ in 0..<12 where cur != fallback {
+                    let nxt = pressNextModelAndWait(axApp, nextItem: nextItem, prevModel: cur)
+                    if nxt == cur || nxt.isEmpty { break }
+                    cur = nxt
+                }
+            }
+            return (cur == fallback, cur, cur != startModel, seen, cur == fallback ? nil : "旧模型「\(target)」不可用，自动切至最强模型「\(fallback)」失败")
+        }
+        for _ in 0..<12 where !startModel.isEmpty && cur != startModel {
             cur = pressNextModelAndWait(axApp, nextItem: nextItem, prevModel: cur)
         }
         let avail = seen.joined(separator: ", ")
@@ -4017,6 +4204,70 @@ if cmd == "read-model" {
         emitAndExit(JSONResult(ok: true, code: 0, message: "读取到模型档位控件", model_tier: name, model_readable: true))
     }
     emitAndExit(JSONResult(ok: true, code: 0, message: "AX 树未暴露模型/思考档位控件，读不到", model_readable: false))
+}
+
+if cmd == "select-strongest-model" {
+    guard let app = getGeminiApp() else {
+        emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法切换最强模型", model_readable: false))
+    }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    guard getMainWindowWithSafeWake(axApp) != nil else {
+        emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口，无法切换最强模型", model_readable: false))
+    }
+    let mRes = selectModelIfNeeded(axApp, targetModel: "strongest")
+    emitAndExit(JSONResult(
+        ok: mRes.ok,
+        code: mRes.ok ? 0 : 14,
+        message: mRes.ok ? "已自动锁定当前最强模型：\(mRes.currentModel)" : nil,
+        error: mRes.error,
+        model_tier: mRes.currentModel.isEmpty ? nil : mRes.currentModel,
+        model_readable: !mRes.currentModel.isEmpty,
+        model_changed: mRes.changed,
+        available_models: mRes.availableModels
+    ))
+}
+
+if cmd == "self-test-model-rank" {
+    let cases: [(models: [String], expected: String)] = [
+        (["氦", "Neon"], "Neon"),
+        (["Hydrogen", "Helium", "Carbon", "Neon"], "Neon"),
+        (["Neon", "Argon", "氦"], "Argon"),
+        (["Neon", "Argon", "Krypton", "Xenon", "Hydrogen"], "Xenon"),
+        (["Gemini 3 Flash", "Gemini 3 Pro", "Gemini 3 Flash Lite"], "Gemini 3 Pro"),
+        (["Gemini 3.5 Pro", "Gemini 4.0 Pro", "Gemini 4.0 Flash"], "Gemini 4.0 Pro"),
+        (["Gemini 3 Thinking", "Gemini 3 Deep Think", "Gemini 3 Ultra"], "Gemini 3 Ultra"),
+        (["Neon (High)", "Neon (Low)", "Neon (Medium)"], "Neon (High)"),
+        (["快速", "思考", "Pro"], "Pro"),
+        (["氢", "氦", "碳", "氖", "氩"], "氩"),
+        (["Gemini 3.0 Pro", "Gemini 3.5 Flash", "Gemini 3.5 Pro"], "Gemini 3.5 Pro"),
+    ]
+    var failures: [String] = []
+    for c in cases {
+        let got = pickStrongestModel(c.models) ?? "nil"
+        if got != c.expected {
+            failures.append("models=\(c.models) expected=\(c.expected) got=\(got)")
+        }
+    }
+    if elementAtomicNumber("Thinking") != nil {
+        failures.append("word-boundary failed for Thinking: got \(String(describing: elementAtomicNumber("Thinking")))")
+    }
+    if !isSmallModelName("Hydrogen") || !isSmallModelName("氦") || !isSmallModelName("Gemini 3 Flash Lite") || isSmallModelName("Neon") || isSmallModelName("Argon") {
+        failures.append("isSmallModelName assertions failed")
+    }
+    if failures.isEmpty {
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: "全部 \(cases.count) 组模型排序测试及词边界/小参数拦截测试通过",
+            available_models: cases.map { $0.expected }
+        ))
+    } else {
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 1,
+            error: failures.joined(separator: " | ")
+        ))
+    }
 }
 
 emitAndExit(JSONResult(ok: false, code: 2, error: "未知子命令：\(cmd)"))

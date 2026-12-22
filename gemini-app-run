@@ -183,8 +183,8 @@ LOCK_TICKET_GRACE_SEC = 0.5
 LOCK_BUSY_ALERT_SEC = 300.0
 # 依据: 允许单元测试通过环境变量调低连续锁忙告警阈值，防止 0 或负数误触发
 MIN_LOCK_BUSY_ALERT_SEC = 0.2
-# 依据: 任务书约定每个挂载目录最多保留 3 个空闲对话，多余条目从 conv_pool.json 摘除（只不复用、不碰侧边栏），防止池膨胀拖慢派发
-MAX_IDLE_CONVS_PER_MOUNT = 3
+# 依据: 对齐 15 并发槽满载理论上限，每个挂载目录最多保留 15 个空闲对话（多余条目从 conv_pool.json 摘除，不碰侧边栏）；仍可通过 GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT 覆盖
+MAX_IDLE_CONVS_PER_MOUNT = 15
 # 依据: 允许单元测试通过环境变量调整单挂载目录空闲上限，最小保留 1 个
 MIN_IDLE_CONVS_PER_MOUNT = 1
 # 依据: 保留最近 200 条 conv-status/dispatch 耗时记录（远大于 5 次判据窗口），控制滚动文件体积 <30KB
@@ -223,6 +223,38 @@ MAX_QUALITY_FOLLOWUPS = 2
 QUALITY_REQUIRED_SECTIONS = ("结果", "改动", "验证", "没做完", "要我接手")
 # 依据: brief 约定首行含 [重] 或 [方案] 时切最强思考档，其余用默认档
 MODEL_TIER_HEAVY_MARKERS = ("[重]", "[方案]")
+DEFAULT_MODEL_POLICY = "strongest"
+SMALL_MODEL_BLOCKLIST = (
+    "flash-lite", "flash_lite", "nano", "micro", "mini", "lite",
+    "haiku", "flash", "fast", "quick", "small", "light",
+    "hydrogen", "helium",
+    "快速", "极速", "轻量", "基础", "精简", "氢", "氦",
+)
+
+
+def is_small_model_name(raw_model: str) -> bool:
+    s = (raw_model or "").strip().lower()
+    if not s:
+        return False
+    for tok in SMALL_MODEL_BLOCKLIST:
+        if any(ord(ch) > 127 for ch in tok):
+            if tok in s:
+                return True
+        else:
+            if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", s):
+                return True
+    return False
+
+
+def resolve_effective_model(raw_model: str | None) -> tuple[str, str]:
+    """解析目标模型策略：未指定时默认 strongest，命中任何小参数模型自动升级为 strongest（除非显式设 GEMINI_APP_ALLOW_SMALL_MODEL=1）。"""
+    allow_small = os.environ.get("GEMINI_APP_ALLOW_SMALL_MODEL", "").strip() == "1"
+    chosen = (raw_model or "").strip() or os.environ.get("GEMINI_APP_DEFAULT_MODEL", "").strip() or DEFAULT_MODEL_POLICY
+    if chosen.lower() in ("strongest", "auto-strongest", "best", "latest", "auto", "最强", "最新最强", "自动最强"):
+        return DEFAULT_MODEL_POLICY, ""
+    if not allow_small and is_small_model_name(chosen):
+        return DEFAULT_MODEL_POLICY, f"[gemini-app-run] 提示：已禁用小参数模型「{chosen}」，自动升级为动态最强模型策略（strongest）。"
+    return chosen, ""
 
 # 退出码约定:
 # 0   - 成功 (result.md 出现末行 DONE)
@@ -2401,10 +2433,13 @@ def cmd_run(args) -> int:
 
     target_conv_id = (getattr(args, "conv_id", None) or "").strip()
     prompt = build_followup_prompt(project_dir, mount_dir, task_id) if target_conv_id else build_prompt(project_dir, mount_dir, task_id)
-    effective_model = (getattr(args, "model", None) or "").strip() or os.environ.get("GEMINI_APP_DEFAULT_MODEL", "").strip()
-    requested_model_tier = effective_model or detect_brief_model_tier(brief_dst)
-    model_probe = probe_model_tier() if (requested_model_tier == "strongest" or os.environ.get("GEMINI_APP_PROBE_MODEL") == "1") else {"model_readable": False, "model_tier": "", "message": "default_tier_no_probe"}
-    if requested_model_tier == "strongest" and not model_probe.get("model_readable"):
+    effective_model, model_notice = resolve_effective_model(getattr(args, "model", None))
+    if model_notice:
+        eprint(model_notice)
+    brief_tier = detect_brief_model_tier(brief_dst)
+    requested_model_tier = effective_model or brief_tier
+    model_probe = probe_model_tier() if (brief_tier == "strongest" or os.environ.get("GEMINI_APP_PROBE_MODEL") == "1") else {"model_readable": False, "model_tier": "", "message": "default_tier_no_probe"}
+    if brief_tier == "strongest" and not model_probe.get("model_readable"):
         eprint(f"[gemini-app-run] 提示：任务书标记 [重]/[方案]（期望最强思考档），但 Gemini.app 模型档位 AX 不可读：{model_probe.get('message')}")
     quality_gate_enabled = _should_enable_quality_gate(args, brief_dst)
 
@@ -2555,7 +2590,7 @@ def cmd_run(args) -> int:
                             timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
                         )
                         if c_code == 0 and c_resp.get("ok") and c_resp.get("continued"):
-                            if c_resp.get("model_tier"):
+                            if c_resp.get("model_tier") and str(c_resp.get("model_tier")).strip().lower() != DEFAULT_MODEL_POLICY:
                                 state["model_tier"] = str(c_resp.get("model_tier"))
                                 state["model_readable"] = bool(c_resp.get("model_readable", True))
                                 if c_resp.get("model_changed"):
@@ -2747,7 +2782,7 @@ def cmd_run(args) -> int:
                         timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
                     )
                     if code == 0 and resp.get("ok"):
-                        if resp.get("model_tier"):
+                        if resp.get("model_tier") and str(resp.get("model_tier")).strip().lower() != DEFAULT_MODEL_POLICY:
                             state["model_tier"] = str(resp.get("model_tier"))
                             state["model_readable"] = bool(resp.get("model_readable", True))
                             if resp.get("model_changed"):
@@ -3445,13 +3480,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "select-strongest"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model / select-strongest",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
     p.add_argument("--brief", help="任务书文件路径（将拷贝到 <项目文件夹>/.gemini-task/<时间戳>/brief.md）")
-    p.add_argument("--model", help="指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen），不传则读取 GEMINI_APP_DEFAULT_MODEL 或沿用界面当前模型")
+    p.add_argument("--model", help="指定 Gemini.app 模型策略（默认 strongest 自动探测并切至最新最强模型；传入小参数模型会自动升级为 strongest）")
     p.add_argument("--conv-id", help="指定复用或检查的会话 ID（followup 追问或 conv-health / rename-conv 使用）")
     p.add_argument("--conv-title", help="派发后把侧栏会话改成的标题（≤28 字）")
     p.add_argument("--title", help="配合 rename-conv 子命令使用的目标标题")
@@ -3507,6 +3542,11 @@ def main() -> int:
         info = probe_model_tier()
         print(json.dumps(info, ensure_ascii=False))
         return 0 if info.get("model_readable") else 1
+    if args.command == "select-strongest":
+        with fair_lock("select-strongest", LOCK_PRIORITY_LOW):
+            s_code, s_resp = run_helper_json(["select-strongest-model"], timeout_sec=30.0)
+        print(json.dumps(s_resp, ensure_ascii=False))
+        return 0 if (s_code == 0 and s_resp.get("ok")) else (s_code or 14)
     if args.command == "conv-activity":
         if not args.conv_id:
             parser.error("conv-activity 需要 --conv-id")

@@ -58,8 +58,8 @@ _零反代 · 零弹窗 · 原生 Swift `AXUIElement` · 并发非阻塞 stdio M
 
 ## 核心特性
 
-- **真后台、零弹窗复用池** — 原生 Swift 助手（`ax_helper.swift`）配合预建会话池（`conv_pool.json`）在后台完成侧边栏切换与发送，彻底移除 `AXRaise` / `activate` 与 `ConnectedFolderNSMenu` 弹窗；支持 `--model` / `GEMINI_APP_DEFAULT_MODEL` / MCP `model` 通过菜单栏「下一个模型」零弹窗后台切模型。
-- **并发非阻塞 MCP 服务** — 零第三方依赖的 stdio MCP（`mcp_server.py`）支持 `background=true`、防 3 分钟客户端硬超时的 `wait_seconds`（超时不杀进程平滑返回 `running`）、`timeout_min` 显式分钟别名与 `status(task_id=...)` 按 ID 回收；工作线程并发响应，长任务等待期间同一连接的 `status` 与 `ping` 立即返回。
+- **真后台、零弹窗复用池** — 原生 Swift 助手（`ax_helper.swift`）配合预建会话池（`conv_pool.json`，单目录默认上限提升至 **15 槽**，对齐 15 并发满载上限）在后台完成侧边栏切换与发送，彻底移除 `AXRaise` / `activate` 与 `ConnectedFolderNSMenu` 弹窗；支持 `--model` / `GEMINI_APP_DEFAULT_MODEL` / MCP `model`（默认 `strongest`）通过菜单栏「下一个模型」零弹窗自动枚举并锁定最新最强旗舰模型（1–118 中英文元素原子序数 + 版本号 + 旗舰词评分，主动拦截 `Hydrogen`/`氦`/`Flash`/`Lite`/`Mini`/`Nano` 等小参数档），并提供 `gemini-app-run select-strongest` 一键校验。
+- **并发非阻塞 MCP 服务** — 零第三方依赖的 stdio MCP（`mcp_server.py`，16 工作线程支持 15 路并发派发 + 实时 `status`/`ping`）支持 `background=true`、防 3 分钟客户端硬超时的 `wait_seconds`（超时不杀进程平滑返回 `running`）、`timeout_min` 显式分钟别名与 `status(task_id=...)` 按 ID 回收；工作线程并发响应，长任务等待期间同一连接的 `status` 与 `ping` 立即返回。
 - **四重防串话与多账号隔离** — `dispatch.lock` 原子租用并绑定存活 PID；实时检查侧边栏忙碌/确认态与正文 `stop_button`；完整规范路径消歧并自动标脏失效槽位；自动读取 `account_config` 当前激活账号别名（`user1` / `user2` / `user3`），严格隔离不同账号已连接目录。
 - **草稿保护、防重发与长任务自愈** — 20h 主动预防重启前只读检测输入框草稿（有草稿直接跳过），慢速故障重启前以 `0600` 权限落盘备份；发送未确认时带 `MAYBE_SENT` 标记禁止二次点击或换会话重派；`pool_all_busy` 内置退避上限，用户手动关闭 `Gemini.app` 立即中止不再强拉起。
 - **零依赖开箱兼容** — 兼容 macOS 系统自带 `/usr/bin/python3`（3.9+）与 Homebrew Python 3.10–3.15，跳过遗留 Intel Python；本机 `swiftc` 原子编译彻底规避 Gatekeeper 拦截；同时适配简中 / 英文界面，附带 `setup-agent.sh` 与 `doctor.sh`。

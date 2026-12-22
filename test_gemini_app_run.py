@@ -2356,7 +2356,7 @@ function run(argv) {
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
     def test_pool_prunes_excess_idle_convs_per_mount(self):
-        """每个挂载目录空闲对话超过上限 K=3 时从 conv_pool.json 摘除多余条目，保留最近使用的 3 个空闲及全部活跃 busy 对话。"""
+        """每个挂载目录空闲对话超过上限 K（显式设 3）时从 conv_pool.json 摘除多余条目，保留最近使用的 3 个空闲及全部活跃 busy 对话；默认上限为 15。"""
         self.state_dir.mkdir(parents=True, exist_ok=True)
         other_root = self.root / "other_root"
         other_root.mkdir(parents=True, exist_ok=True)
@@ -2401,7 +2401,11 @@ function run(argv) {
         pool_file.write_text(json.dumps({"conversations": convs}, ensure_ascii=False), encoding="utf-8")
         env = self._base_env(
             connected=[self.parent_a, other_root],
-            extra={"FAKE_CONV_ID": "sidebar.conversation.c_a_idle_09", "GEMINI_APP_RUN_RESERVE_SEC": "0"},
+            extra={
+                "FAKE_CONV_ID": "sidebar.conversation.c_a_idle_09",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "3",
+            },
         )
         p = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
@@ -3628,7 +3632,7 @@ function run(argv) {
         self.assertTrue(st.get("model_readable"), st)
 
     def test_default_model_env_var_and_cli_override_precedence(self):
-        """GEMINI_APP_DEFAULT_MODEL 在未传 --model 时生效，显式 --model 优先级高于环境变量。"""
+        """默认使用 strongest；小参数模型自动升级为 strongest，除非显式设 GEMINI_APP_ALLOW_SMALL_MODEL=1；非小参数显式 --model 优先级高于环境变量。"""
         env = self._base_env(connected=[self.parent_a])
         env["GEMINI_APP_DEFAULT_MODEL"] = "Neon"
         p1 = subprocess.run(
@@ -3641,8 +3645,20 @@ function run(argv) {
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
+        p3 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--model", "Argon", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p3.returncode, 0, (p3.stdout, p3.stderr))
+        env_allow = dict(env)
+        env_allow["GEMINI_APP_ALLOW_SMALL_MODEL"] = "1"
+        p4 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--model", "Hydrogen", "--timeout", "1", "--poll", "0.2"],
+            env=env_allow, capture_output=True, text=True,
+        )
+        self.assertEqual(p4.returncode, 0, (p4.stdout, p4.stderr))
         dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
-        self.assertEqual([d.get("model") for d in dispatches], ["Neon", "Hydrogen"])
+        self.assertEqual([d.get("model") for d in dispatches], ["Neon", "strongest", "Argon", "Hydrogen"])
 
     def test_mcp_server_exposes_and_forwards_optional_model_param(self):
         """mcp_server.py 保持三工具列表不变，并在 dispatch/followup 上暴露可选 model 参数。"""

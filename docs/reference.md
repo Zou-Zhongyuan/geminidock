@@ -91,7 +91,9 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_RUN_PLIST` | `~/Library/Preferences/com.google.GeminiMacOS.plist` | 覆盖 Gemini App 配置 plist 路径（测试用） |
 | `GEMINI_APP_RUN_ACCOUNT_CONFIG` | `~/Library/Application Support/com.google.GeminiMacOS/account_config` | 覆盖 Gemini App 当前账号配置文件路径（多账号解析与测试用） |
 | `GEMINI_APP_RUN_USER_ALIAS` | 自动从 `account_config` 读取 | 强制指定 Gemini App 账号别名（如 `user2`、`user3`），覆盖自动检测 |
-| `GEMINI_APP_DEFAULT_MODEL` | 空（沿用界面当前模型） | 派发/追问时的默认模型名（如 `Neon`）；未传 `--model` 时生效，零弹窗自动切换 |
+| `GEMINI_APP_DEFAULT_MODEL` | `strongest`（自动探测最新最强） | 派发/追问时的默认模型策略；未传 `--model` 时默认动态枚举并切换至当前客户端最强旗舰模型（可用 `GEMINI_APP_ALLOW_SMALL_MODEL=1` 放行小参数模型） |
+| `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` | `15` | 每个挂载目录在 `conv_pool.json` 保留的空闲复用槽位上限（对齐 15 并发满载上限） |
+| `GEMINI_APP_ALLOW_SMALL_MODEL` | `0` | 设为 `1` 允许显式传入 `Hydrogen`/`氦`/`Flash`/`Lite`/`Mini`/`Nano` 等小参数模型，默认自动升级为 `strongest` |
 | `GEMINI_APP_RUN_PREPARE_IDLE_WAIT_SEC` | `25` | `prepare-pool` 建槽后等待初始化回复完成并进入空闲状态的最大秒数 |
 | `GEMINI_APP_MAX_POOL_BUSY_RETRIES` | `3` | 派发遇 `pool_all_busy` 时的最大重试次数，超限即快速退出 `13` |
 | `GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS` | `10` | 派发遇 `pool_all_busy` 时每次重试前的退避等待秒数（等待期间若手动关闭 Gemini.app 会立即中止） |

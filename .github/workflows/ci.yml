@@ -34,6 +34,7 @@ jobs:
           swiftc -O -framework Cocoa -framework ApplicationServices ax_helper.swift -o gemini-ax-helper
           chmod +x gemini-ax-helper
           lipo -archs gemini-ax-helper
+          ./gemini-ax-helper self-test-model-rank
 
       - name: Test stock macOS /usr/bin/python3 (3.9+) import and CLI help
         run: |

@@ -98,7 +98,7 @@ TOOLS = [
                 },
                 "model": {
                     "type": "string",
-                    "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
+                    "description": "可选：模型策略，默认 strongest（每次自动枚举当前客户端可用模型并切至最新、最强旗舰档，主动排除 Hydrogen/氦/Flash/Lite 等小参数模型；未来 Google 更新模型自动升级）",
                 },
                 "background": {
                     "type": "boolean",
@@ -133,7 +133,7 @@ TOOLS = [
                 },
                 "model": {
                     "type": "string",
-                    "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
+                    "description": "可选：模型策略，默认 strongest（每次自动枚举当前客户端可用模型并切至最新、最强旗舰档，主动排除 Hydrogen/氦/Flash/Lite 等小参数模型；未来 Google 更新模型自动升级）",
                 },
                 "background": {
                     "type": "boolean",
@@ -542,7 +542,7 @@ def _dispatch_worker(req: dict) -> None:
 
 def main() -> int:
     # 轻量并发处理 tools/call，确保长时 dispatch/followup 等待期间同一 stdio 连接上的 status/ping 立即响应
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="mcp-worker") as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="mcp-worker") as pool:
         for raw in sys.stdin:
             line = raw.strip()
             if not line:
