@@ -47,6 +47,17 @@ _零反代 · 零弹窗 · 原生 Swift `AXUIElement` · 并发非阻塞 stdio M
 
 </div>
 
+<p align="center">
+  <a href="https://zou-zhongyuan.github.io/watch/geminidock/">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="./docs/film/poster.jpg">
+      <img src="./docs/film/preview.webp" alt="GeminiDock · 在后台分发任务，按任务 ID 收回结果。 点击观看有声版。" width="800">
+    </picture>
+  </a>
+  <br>
+  <a href="https://zou-zhongyuan.github.io/watch/geminidock/"><strong>▶ 播放 GeminiDock 宣传片 · 00:24</strong></a> &nbsp;·&nbsp; <a href="https://raw.githubusercontent.com/Zou-Zhongyuan/geminidock/main/docs/film/geminidock.mp4">高清 MP4</a>
+</p>
+
 ---
 
 **GeminiDock** 是 MIT 开源的本地子代理桥接工具。它不抓包、不反代、不提取 Cookie/Token，仅通过 macOS 官方辅助功能 API（`AXUIElement`）与预建的**复用会话池**，把独立编码、写测试、文档与仓内调研任务后台投递给本机已登录的 `/Applications/Gemini.app`，自动回收 `<项目>/.gemini-task/<id>/result.md` 并支持在同一对话内追问——全程不抢前台、不盖窗口、不动鼠标键盘与剪贴板。

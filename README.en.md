@@ -47,6 +47,17 @@
 
 </div>
 
+<p align="center">
+  <a href="https://zou-zhongyuan.github.io/watch/geminidock/">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="./docs/film/poster.jpg">
+      <img src="./docs/film/preview.webp" alt="GeminiDock · 24-second project film. Select to play with sound." width="800">
+    </picture>
+  </a>
+  <br>
+  <a href="https://zou-zhongyuan.github.io/watch/geminidock/"><strong>▶ Watch GeminiDock · 00:24</strong></a> &nbsp;·&nbsp; <a href="https://raw.githubusercontent.com/Zou-Zhongyuan/geminidock/main/docs/film/geminidock.mp4">MP4 · 1080p</a>
+</p>
+
 ---
 
 **GeminiDock** is an MIT-licensed local subagent bridge for **Antigravity**, **Codex (CLI & ChatGPT Desktop)**, **Claude Code**, **Cursor**, and **OpenClaw**. It never intercepts traffic, extracts cookies/tokens, or proxies third-party APIs — it strictly uses macOS Accessibility APIs (`AXUIElement`) with a pre-warmed **reusable conversation pool** to delegate coding, unit tests, documentation, and repo research to your locally signed-in `/Applications/Gemini.app` and collect `<project>/.gemini-task/<id>/result.md` without stealing focus or touching your clipboard.
