@@ -29,7 +29,7 @@
     <img src="https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml/badge.svg" alt="macOS CI" />
   </a>
   <a href="./CHANGELOG.md">
-    <img src="https://img.shields.io/badge/Version-v1.4.0-1a1a17?style=flat-square" alt="Version v1.4.0" />
+    <img src="https://img.shields.io/badge/Version-v1.5.0-1a1a17?style=flat-square" alt="Version v1.5.0" />
   </a>
   <a href="./docs/setup.md">
     <img src="https://img.shields.io/badge/macOS-15%2B%20%C2%B7%20Apple%20Silicon-4e4d49?style=flat-square" alt="macOS 15+ Apple Silicon" />
@@ -70,7 +70,8 @@
 ## Why GeminiDock
 
 - **Zero-Popup Background Pool & Auto-Strongest Model Switching** — Native Swift helper (`ax_helper.swift`) dispatches into pre-warmed conversations (default **15 idle slots per mount**, aligned with the 15-slot concurrency cap) without `AXRaise`, `activate`, or `ConnectedFolderNSMenu` popups; defaults to `strongest` to silently enumerate models via `AXMenuBar` ("Next Model") and pick the latest flagship (periodic-table atomic number 1–118 + version + flagship keyword scoring while blocking small/light tiers like `Hydrogen`/`氦`/`Flash`/`Lite`/`Mini`/`Nano`), plus `gemini-app-run select-strongest`.
-- **Concurrent Non-Blocking stdio MCP** — Zero-dependency `mcp_server.py` (16 worker threads for 15 concurrent dispatches plus responsive `status`/`ping`) supports `background=true`, `wait_seconds` (hands off as `running` before 3-minute client RPC timeouts without killing the task), `timeout_min`, and `status(task_id=...)`.
+- **Zero-Poll Parallel / DAG Orchestrator & Fast Dispatch (v1.5.0)** — Built-in `batch_runner.py` and MCP `dispatch_batch` provide `batch --stdin`/`--spec`, zero-token `wait`, `depends_on` DAG wiring with `{{task.<id>.result_path}}` placeholders, `serial_group` mutexes, auto pool expansion, `pool-clean`, and `stats --with-antigravity`. Combined with PID/version/TTL model caching, the `skipPostWait` fix on reuse dispatches, 15s fast health checks, and adaptive backup-prompt backoff, live benchmarks cut median `dispatch` lock hold from **7.24s to 2.43s (-66%)** and `dismiss-backup` lock contention by **~83%**.
+- **Concurrent Non-Blocking stdio MCP** — Zero-dependency `mcp_server.py` (16 worker threads for 15 concurrent dispatches plus responsive `status`/`ping`) exposes `dispatch`, `dispatch_batch`, `followup`, and `status` (with `batch_id`/`task_ids` and result truncation), `background=true`, `wait_seconds`, and `timeout_min`.
 - **Anti-Cross-Talk Guardrails & Multi-Account Isolation** — Atomic `dispatch.lock` lease with live PID ownership, real-time busy/`stop_button` checks, canonical mount-path disambiguation with automatic dirty-slot disqualification, and active-account resolution via `account_config` (`user1`/`user2`/`user3`).
 - **Draft Safety, No Duplicate Sends & Graceful Stop** — Skips 20h proactive restarts when an unsent composer draft exists (backs up `0600` before forced slow-app restarts), tags unconfirmed submits with `MAYBE_SENT` to prevent duplicate dispatches, bounds `pool_all_busy` retries with backoff, and stops immediately if you manually quit `Gemini.app`.
 - **Zero-Dependency macOS Compatibility** — Runs on stock `/usr/bin/python3` (3.9+) or Homebrew Python while skipping stale Intel interpreters, compiles `gemini-ax-helper` locally with `swiftc` to avoid Gatekeeper prompts, supports English & Simplified Chinese Gemini UIs, and ships `setup-agent.sh` + `doctor.sh`.

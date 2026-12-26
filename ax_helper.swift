@@ -1697,9 +1697,73 @@ func pickStrongestModel(_ models: [String]) -> String? {
     return bestModel
 }
 
+struct StrongestModelCache: Codable {
+    var app_pid: Int32
+    var app_version: String
+    var strongest: String
+    var available: [String]
+    var updated_at: Double
+}
+
+func geminiAppVersionString(_ app: NSRunningApplication?) -> String {
+    guard let url = app?.bundleURL,
+          let info = Bundle(url: url)?.infoDictionary else {
+        return ""
+    }
+    let shortVer = (info["CFBundleShortVersionString"] as? String) ?? ""
+    let buildVer = (info["CFBundleVersion"] as? String) ?? ""
+    if shortVer.isEmpty { return buildVer }
+    if buildVer.isEmpty { return shortVer }
+    return "\(shortVer) (\(buildVer))"
+}
+
+func modelCacheFileURL() -> URL {
+    let env = ProcessInfo.processInfo.environment
+    if let raw = env["GEMINI_APP_MODEL_CACHE_FILE"], !raw.trimmingCharacters(in: .whitespaces).isEmpty {
+        return URL(fileURLWithPath: NSString(string: raw).expandingTildeInPath)
+    }
+    let stateRoot: String
+    if let sd = env["GEMINI_APP_RUN_STATE_DIR"], !sd.trimmingCharacters(in: .whitespaces).isEmpty {
+        stateRoot = NSString(string: sd).expandingTildeInPath
+    } else {
+        stateRoot = NSHomeDirectory() + "/.local/state/geminidock"
+    }
+    return URL(fileURLWithPath: stateRoot).appendingPathComponent("strongest_model_cache.json")
+}
+
+func modelCacheTTLSec() -> Double {
+    if let raw = ProcessInfo.processInfo.environment["GEMINI_APP_MODEL_CACHE_TTL_SEC"],
+       let val = Double(raw.trimmingCharacters(in: .whitespaces)) {
+        return max(0.0, val)
+    }
+    return 21600.0
+}
+
+func readStrongestModelCache() -> StrongestModelCache? {
+    let url = modelCacheFileURL()
+    guard let data = try? Data(contentsOf: url) else { return nil }
+    return try? JSONDecoder().decode(StrongestModelCache.self, from: data)
+}
+
+func writeStrongestModelCache(_ cache: StrongestModelCache) {
+    let url = modelCacheFileURL()
+    let dir = url.deletingLastPathComponent()
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    guard let data = try? JSONEncoder().encode(cache) else { return }
+    let tmp = dir.appendingPathComponent(".strongest_model_cache.\(getpid()).tmp")
+    do {
+        try data.write(to: tmp, options: .atomic)
+        _ = rename(tmp.path, url.path)
+    } catch {
+        try? FileManager.default.removeItem(at: tmp)
+    }
+}
+
 func selectModelIfNeeded(
     _ axApp: AXUIElement,
-    targetModel: String
+    targetModel: String,
+    app: NSRunningApplication? = nil,
+    forceProbe: Bool = false
 ) -> (ok: Bool, currentModel: String, changed: Bool, availableModels: [String], error: String?) {
     let target = targetModel.trimmingCharacters(in: .whitespacesAndNewlines)
     let startModel = readCurrentModelName(axApp) ?? ""
@@ -1710,6 +1774,28 @@ func selectModelIfNeeded(
     if !wantStrongest && !startModel.isEmpty && modelMatches(startModel, target: target) {
         return (true, startModel, false, [], nil)
     }
+
+    let ttl = modelCacheTTLSec()
+    let appPid = app?.processIdentifier ?? 0
+    let appVer = geminiAppVersionString(app)
+    let nowTs = Date().timeIntervalSince1970
+    var cachedStrongest = ""
+    var cachedAvailable: [String] = []
+    var cacheValid = false
+    if wantStrongest && !forceProbe && ttl > 0 && appPid > 0,
+       let cache = readStrongestModelCache(),
+       cache.app_pid == appPid,
+       cache.app_version == appVer,
+       (nowTs - cache.updated_at) < ttl,
+       !cache.strongest.isEmpty {
+        cacheValid = true
+        cachedStrongest = cache.strongest
+        cachedAvailable = cache.available
+        if !startModel.isEmpty && modelMatches(startModel, target: cachedStrongest) {
+            return (true, startModel, false, cachedAvailable, nil)
+        }
+    }
+
     guard let nextItem = findNextModelMenuItem(axApp) else {
         if wantStrongest && !startModel.isEmpty {
             return (true, startModel, false, [startModel], nil)
@@ -1720,13 +1806,23 @@ func selectModelIfNeeded(
     if !startModel.isEmpty { seen.append(startModel) }
     var cur = startModel
     var matched = false
+    var discoveredBetter = false
+    let cachedScore = cacheValid ? scoreModelStrength(cachedStrongest) : Int.min
     for _ in 0..<12 {
         let nxt = pressNextModelAndWait(axApp, nextItem: nextItem, prevModel: cur)
         cur = nxt
         if !nxt.isEmpty && !seen.contains(nxt) {
             seen.append(nxt)
         }
-        if !wantStrongest && !nxt.isEmpty && modelMatches(nxt, target: target) {
+        if wantStrongest && cacheValid && !nxt.isEmpty {
+            let sc = scoreModelStrength(nxt)
+            if sc > cachedScore {
+                discoveredBetter = true
+            } else if modelMatches(nxt, target: cachedStrongest) && !discoveredBetter {
+                matched = true
+                break
+            }
+        } else if !wantStrongest && !nxt.isEmpty && modelMatches(nxt, target: target) {
             matched = true
             break
         }
@@ -1735,6 +1831,9 @@ func selectModelIfNeeded(
         }
     }
     if wantStrongest {
+        if cacheValid && matched && !discoveredBetter {
+            return (true, cur, cur != startModel, cachedAvailable.isEmpty ? seen : cachedAvailable, nil)
+        }
         guard let best = pickStrongestModel(seen) else {
             return (false, cur, false, seen, "未能枚举到任何可用模型")
         }
@@ -1744,6 +1843,15 @@ func selectModelIfNeeded(
                 if nxt == cur || nxt.isEmpty { break }
                 cur = nxt
             }
+        }
+        if cur == best && appPid > 0 {
+            writeStrongestModelCache(StrongestModelCache(
+                app_pid: appPid,
+                app_version: appVer,
+                strongest: best,
+                available: seen,
+                updated_at: Date().timeIntervalSince1970
+            ))
         }
         return (cur == best, cur, cur != startModel, seen, cur == best ? nil : "枚举到最强模型「\(best)」，但切回失败，当前为「\(cur)」")
     }
@@ -2922,6 +3030,7 @@ if cmd == "dispatch" {
     var targetModel = ""
     var allowFolderMenu = false
     var skipPostWait = false
+    var forceProbeModel = false
     var preferredConvIds: [String] = []
     var excludedConvIds: Set<String> = []
     var i = 1
@@ -2949,6 +3058,9 @@ if cmd == "dispatch" {
             i += 1
         } else if args[i] == "--skip-post-wait" {
             skipPostWait = true
+            i += 1
+        } else if args[i] == "--force-probe-model" {
+            forceProbeModel = true
             i += 1
         } else if args[i] == "--allow-open-panel" {
             // 兼容旧 CLI 参数：不再走前台 open-panel
@@ -3131,7 +3243,7 @@ if cmd == "dispatch" {
     var finalModel = readCurrentModelName(axApp) ?? ""
     var modelChanged = false
     if !targetModel.isEmpty {
-        let mRes = selectModelIfNeeded(axApp, targetModel: targetModel)
+        let mRes = selectModelIfNeeded(axApp, targetModel: targetModel, app: app, forceProbe: forceProbeModel)
         finalModel = mRes.currentModel
         modelChanged = mRes.changed
         if !mRes.ok {
@@ -3154,7 +3266,7 @@ if cmd == "dispatch" {
         }
     }
 
-    let sent = inputAndSendPromptBackground(axApp, prompt: prompt)
+    let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait)
     if !sent.ok {
         emitAndExit(JSONResult(
             ok: false,
@@ -3394,6 +3506,8 @@ if cmd == "continue-conv" {
     var mountDir = ""
     var prompt = ""
     var targetModel = ""
+    var skipPostWait = false
+    var forceProbeModel = false
     var i = 1
     while i < args.count {
         if args[i] == "--conv-id", i + 1 < args.count {
@@ -3408,6 +3522,12 @@ if cmd == "continue-conv" {
         } else if args[i] == "--model", i + 1 < args.count {
             targetModel = args[i + 1]
             i += 2
+        } else if args[i] == "--skip-post-wait" {
+            skipPostWait = true
+            i += 1
+        } else if args[i] == "--force-probe-model" {
+            forceProbeModel = true
+            i += 1
         } else {
             i += 1
         }
@@ -3609,7 +3729,7 @@ if cmd == "continue-conv" {
     var finalModel = readCurrentModelName(axApp) ?? ""
     var modelChanged = false
     if !targetModel.isEmpty {
-        let mRes = selectModelIfNeeded(axApp, targetModel: targetModel)
+        let mRes = selectModelIfNeeded(axApp, targetModel: targetModel, app: app, forceProbe: forceProbeModel)
         finalModel = mRes.currentModel
         modelChanged = mRes.changed
         if !mRes.ok {
@@ -3631,7 +3751,7 @@ if cmd == "continue-conv" {
         }
     }
 
-    let sent = inputAndSendPromptBackground(axApp, prompt: prompt)
+    let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait)
     if !sent.ok {
         finishContinue(JSONResult(
             ok: false,
@@ -4214,7 +4334,7 @@ if cmd == "select-strongest-model" {
     guard getMainWindowWithSafeWake(axApp) != nil else {
         emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口，无法切换最强模型", model_readable: false))
     }
-    let mRes = selectModelIfNeeded(axApp, targetModel: "strongest")
+    let mRes = selectModelIfNeeded(axApp, targetModel: "strongest", app: app, forceProbe: true)
     emitAndExit(JSONResult(
         ok: mRes.ok,
         code: mRes.ok ? 0 : 14,

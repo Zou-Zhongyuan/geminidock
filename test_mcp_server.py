@@ -108,10 +108,11 @@ class McpServerTests(unittest.TestCase):
     def test_tools_list_schema(self) -> None:
         resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = {t["name"]: set(t["inputSchema"]["properties"].keys()) for t in resp["result"]["tools"]}
-        self.assertEqual(set(tools.keys()), {"dispatch", "followup", "status"})
+        self.assertEqual(set(tools.keys()), {"dispatch", "dispatch_batch", "followup", "status"})
         self.assertTrue({"dir", "brief_text", "timeout", "timeout_min", "model", "background", "wait_seconds"}.issubset(tools["dispatch"]))
+        self.assertTrue({"tasks", "max_parallel", "auto_prepare_pool", "retries", "background", "wait_seconds", "max_result_chars"}.issubset(tools["dispatch_batch"]))
         self.assertTrue({"conv_id", "dir", "text", "timeout", "timeout_min", "model", "background", "wait_seconds"}.issubset(tools["followup"]))
-        self.assertTrue({"all", "task_id"}.issubset(tools["status"]))
+        self.assertTrue({"all", "task_id", "task_ids", "batch_id", "max_result_chars"}.issubset(tools["status"]))
 
     def test_sync_fast_task_returns_done(self) -> None:
         res = mcp_server._run_dispatch(str(self.tmp), "FAST_TASK", 5, wait_seconds=5)
@@ -350,6 +351,63 @@ class McpServerTests(unittest.TestCase):
             }
         )
         self.assertEqual(bad_req["error"]["code"], -32602, bad_req)
+
+    def test_dispatch_batch_validation_and_status_batch_truncation(self) -> None:
+        bad_batch = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {"name": "dispatch_batch", "arguments": {"tasks": []}},
+            }
+        )
+        self.assertEqual(bad_batch["error"]["code"], -32602, bad_batch)
+
+        long_res = self.tmp / "long_result.md"
+        long_res.write_text("H" * 300 + "T" * 300, encoding="utf-8")
+        tfile = self.state_dir / "tasks" / "LONG1-999.json"
+        tfile.write_text(json.dumps({
+            "task_id": "LONG1",
+            "pid": 999,
+            "status": "done",
+            "conv_id": "c_long",
+            "result_path": str(long_res),
+        }), encoding="utf-8")
+        st_multi = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "status",
+                    "arguments": {"task_ids": ["LONG1", "MISSING"], "max_result_chars": 250},
+                },
+            }
+        )
+        payload = json.loads(st_multi["result"]["content"][0]["text"])
+        self.assertEqual(payload["tasks"][0]["status"], "done")
+        self.assertTrue(payload["tasks"][0]["result_truncated"])
+        self.assertIn("已截断", payload["tasks"][0]["result"])
+        self.assertEqual(payload["tasks"][1]["status"], "not_found")
+
+        bdir = self.state_dir / "batches"
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / "b-demo.json").write_text(json.dumps({
+            "batch_id": "b-demo",
+            "status": "done",
+            "tasks": [{"id": "t1", "status": "done", "result_path": str(long_res)}],
+        }), encoding="utf-8")
+        st_batch = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {"name": "status", "arguments": {"batch_id": "b-demo", "max_result_chars": 250}},
+            }
+        )
+        bpayload = json.loads(st_batch["result"]["content"][0]["text"])
+        self.assertEqual(bpayload["batch_id"], "b-demo")
+        self.assertTrue(bpayload["tasks"][0]["truncated"])
 
 
 if __name__ == "__main__":

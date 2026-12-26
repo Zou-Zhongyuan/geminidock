@@ -2,6 +2,23 @@
 
 本项目所有重要变更均记录于此。
 
+## [1.5.0] - 2026-12-27
+
+### 新增
+- **零轮询并行 / DAG 编排器（`batch_runner.py`）**：
+  - 新增 `gemini-app-run batch --stdin / --spec`、`wait`（支持 `--batch`、`--all-running`、`--mode {all,any}`）、`pool-clean` 与 `stats [--days N] [--with-antigravity]` 子命令。
+  - 支持多任务并发派发、按挂载目录自动扩池、`depends_on` 依赖拓扑与环检测、`serial_group` 同文件串行互斥、`{{task.<id>.result_path}}` / `conv_id` / `task_id` 跨阶段自动传递、瞬态 `exit 13/14` 自动重试与输出截断保护。
+  - MCP `mcp_server.py`（v1.5.0）新增 **`dispatch_batch`** 工具，`status` 新增 `batch_id` / `task_ids` / `max_result_chars` 截断保护；`dispatch`/`followup` 返回 `wait_cmd`，配合宿主后台命令实现零 Token 自动唤醒。
+- **`strongest` 模型探测缓存（`ax_helper.swift`）**：
+  - 新增基于 `app_pid` + App 版本号 + TTL（默认 6h，可用 `GEMINI_APP_MODEL_CACHE_TTL_SEC` 调整）的 `strongest_model_cache.json` 缓存；命中且当前已是目标最强模型时零点击直接返回，`select-strongest-model` 支持强制刷新。
+
+### 性能与修复
+- **修复复用派发路径漏传 `skipPostWait`**：`ax_helper.swift` 的 `dispatch` 复用分支现正确透传 `skipPostWait`，并为 `continue-conv` 增加 `--skip-post-wait`。
+- **巡检提速与锁风暴治理**：`CONTINUE_CHECK_INTERVAL_SEC` 由 `60s` 降至 `15s`（前 20s 保护且 `result.md` 6s 内有新写入时跳过 AX 巡检）；`BACKUP_CHECK_INTERVAL_SEC` 改为前 45s 仅在 5/15/35s 检查、随后退避至 `60s`，并加 4s 跨进程全局节流。
+- **槽位周转与可选快速路径**：默认 `RESERVE_SECONDS` 降至 `10s`（仍支持 `GEMINI_APP_RUN_RESERVE_SEC` 覆盖）；新增 `GEMINI_APP_SKIP_PRECHECK=1`（跳过健康槽冗余 `precheck-conv-status`）与 `GEMINI_APP_AUTO_PREPARE_POOL=1`（缺槽时自动补建 1 槽重试）。
+- **精简任务提示词**：`build_prompt` 引导合并同类命令、会话内自修报错，并将 `result.md` 控制在精简结构化 80 行内。
+- **实测效果**（Apple Silicon + Gemini.app v1.159.5）：`dispatch` 持锁中位数由 `7.24s` 降至 `2.43s`（-66%），无重启纯派发 `2.30s`；145s 并发压测期间 `dismiss-backup` 仅触发 `6` 次（降约 83%）；3 任务 2 阶段 DAG 批处理 3/3 `done`、并行加速 `1.35x`、全程 0 次定时轮询。
+
 ## [1.4.0] - 2026-12-16
 
 ### 新增

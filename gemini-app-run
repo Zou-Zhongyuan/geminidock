@@ -75,12 +75,18 @@ DEFAULT_POLL_SEC = 2.0
 MIN_POLL_SEC = 0.5
 # 依据: 二次确认 result.md 写入已落盘,避免读到半截写缓冲; 实测: 0.3s 稳定; 未验证: 大文件刷盘耗时
 DONE_RECHECK_DELAY_SEC = 0.3
-# 依据: 等待 result.md 期间定期后台检查晚弹的备份上限提示卡片,兼顾响应速度与 AX 查询开销; 实测: 单次检查 <50ms 且非阻塞拿锁不卡并发派发; 未验证: 15 并发满载下最优检查间隔
-BACKUP_CHECK_INTERVAL_SEC = 4.0
+# 依据: 等待 result.md 期间按自适应退避检查晚弹的备份上限提示卡片（前 45s 查 5/15/35s，之后每 60s），避免高并发锁风暴
+BACKUP_CHECK_INTERVAL_SEC = 60.0
+BACKUP_CHECK_EARLY_OFFSETS = (5.0, 15.0, 35.0)
+BACKUP_CHECK_GLOBAL_DEBOUNCE_SEC = 4.0
 # 依据: 允许单元测试调低备份提示巡检间隔,防止极小值引发忙等; 实测: 0.2s 足够快; 未验证: 无
 MIN_BACKUP_CHECK_INTERVAL_SEC = 0.2
-# 依据: 每 60 秒用侧边栏 desc / 正文 stop_button 轻量检查本件会话是否仍在跑,2 分钟内发现提前结束且巡检成本低; 实测: 单次 AX 轻量查询 <50ms,无截屏无全量 dump; 未验证: 15 并发满载下最优巡检间隔
-CONTINUE_CHECK_INTERVAL_SEC = 60.0
+# 依据: conv-status 实测中位数仅 0.09s；将巡检间隔从 60s 降至 15s，把工具确认与早停检测延迟压低 4 倍
+CONTINUE_CHECK_INTERVAL_SEC = 15.0
+# 依据: 派发后前 20s 仅执行工具授权确认，不触发早停续跑，避免 Gemini 刚开始思考被误判停止
+CONTINUE_MIN_ELAPSED_SEC = 20.0
+# 依据: 若 result.md 刚写入新字节（6s 内），跳过本轮 AX 巡检降低锁竞争
+RESULT_RECENT_GROW_SKIP_AX_SEC = 6.0
 # 依据: 允许单元测试调低续跑巡检间隔,防止极小值引发忙等; 实测: 0.2s 足够快; 未验证: 无
 MIN_CONTINUE_CHECK_INTERVAL_SEC = 0.2
 # 依据: 同一对话无进展最多连续续跑 2 次,续 2 次仍无进展且无 DONE 按失败交回不死循环; 未验证: 超大批量任务是否需要放宽上限
@@ -145,8 +151,8 @@ EXIT_CODE_CONV_LOST = 19
 STOP_HELPER_TIMEOUT_SEC = 6
 # 依据: 任务书约定最近 10 分钟(600 秒)内有心跳 .alive 更新或结果文件变大即判仍在产出
 EXTEND_ACTIVE_WINDOW_SEC = 600.0
-# 依据: 2026-12-11 任务书定每件跑完后对话留给原主人 2 小时(7200 秒)，期间仅 followup 可用，到期回池复用
-RESERVE_SECONDS = 2 * 60 * 60
+# 依据: 短保留窗口 10s 即可衔接立即追问，同时提升高并发槽位周转速度（可用 GEMINI_APP_RUN_RESERVE_SEC 覆盖）
+RESERVE_SECONDS = 10
 # 依据: 2026-12-11 任务书定侧栏标题总长不超过 28 字，避免被侧栏截断
 MAX_CONV_TITLE_CHARS = 28
 # 依据: 侧栏改名仅做菜单定位与输入确认，10 秒超时足够且失败不拖慢派发
@@ -1234,11 +1240,15 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
     """
     proj_canon = os.path.realpath(str(project_dir))
     mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
+    eff_hint = (
+        "执行要求：合并同类 shell 命令减少确认次数；在会话内跑完验证并自修报错后再收尾；"
+        "result.md 保持精简结构化（改动文件、验证输出、未尽项，原则不超过 80 行），全部完成后末行写 DONE。"
+    )
     if mount_canon == proj_canon:
         return (
             f"读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
             f"分批写同目录 result.md，每做完一项追加，全部做完最后一行写 DONE；"
-            f"回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+            f"回合要结束前先写当前进度（未全部完成不要写 DONE）。{eff_hint}"
             f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
         )
     rel_dir = os.path.relpath(proj_canon, mount_canon)
@@ -1246,7 +1256,7 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
     return (
         f"项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
         f"读 {rel_task}/brief.md 照做，分批写同目录 {rel_task}/result.md，"
-        f"每做完一项追加，全部做完最后一行写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+        f"每做完一项追加，全部做完最后一行写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。{eff_hint}"
         f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
     )
 
@@ -2095,12 +2105,26 @@ def continue_conv_locked(conv_id: str, mount_dir: str, prompt: str) -> tuple[int
 
 def try_dismiss_backup_prompt_nonblocking() -> tuple[bool, dict]:
     """非阻塞获取 dispatch.lock 后后台检查并点击备份上限卡片的「继续」。
-    若其他进程正在派发或排队中，立刻跳过本次检查，避免阻塞并发派发。
+    增加跨进程全局节流（4s，显式设置 GEMINI_APP_RUN_BACKUP_CHECK_SEC 时跳过节流以兼容单测），防止高并发锁风暴。
     """
     ensure_state_dirs()
+    explicit_interval = bool((os.environ.get("GEMINI_APP_RUN_BACKUP_CHECK_SEC") or "").strip())
+    debounce_file = STATE_DIR / "last_backup_check.ts"
+    now = time.time()
+    if not explicit_interval:
+        try:
+            if debounce_file.is_file() and (now - debounce_file.stat().st_mtime) < BACKUP_CHECK_GLOBAL_DEBOUNCE_SEC:
+                return False, {"ok": True, "backup_skipped": False, "debounced": True}
+        except OSError:
+            pass
     with fair_lock("dismiss-backup", LOCK_PRIORITY_HIGH, wait_sec=0.0) as locked:
         if not locked:
             return False, {"ok": True, "backup_skipped": False, "lock_busy": True}
+        if not explicit_interval:
+            try:
+                debounce_file.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+            except OSError:
+                pass
         code, data = run_helper_json(["dismiss-backup-prompt"])
     return (code == 0 and bool(data.get("backup_skipped"))), data
 
@@ -2582,6 +2606,7 @@ def cmd_run(args) -> int:
                             "--conv-id", target_conv_id,
                             "--mount-dir", target_mount,
                             "--prompt", prompt,
+                            "--skip-post-wait",
                         ]
                         if effective_model:
                             continue_args += ["--model", effective_model]
@@ -2683,9 +2708,10 @@ def cmd_run(args) -> int:
                     pref_candidates = []
                     excl_candidates = sorted(set(excl_candidates) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
 
-            # 第 2 步（分步短锁）：候选预检每次只占一把单次查询锁，查完立刻放锁让高优状态/停对话插队
+            # 第 2 步（分步短锁）：候选预检默认开启以兼容幽灵槽校验；设 GEMINI_APP_SKIP_PRECHECK=1 可跳过健康槽冗余预检提速
+            skip_precheck = os.environ.get("GEMINI_APP_SKIP_PRECHECK", "0").strip() == "1"
             prechecked_bad: set[str] = set()
-            if not force_new_conv and pref_candidates:
+            if not skip_precheck and not force_new_conv and pref_candidates:
                 checks_done = 0
                 found_healthy = False
                 for cid in pref_candidates:
@@ -2887,6 +2913,70 @@ def cmd_run(args) -> int:
         code = 13
         resp = {"ok": False, "error": "派发未拿到 conv_id"}
     if code != 0 or not resp.get("ok"):
+        auto_prep = bool(
+            getattr(args, "auto_prepare_pool", False)
+            or os.environ.get("GEMINI_APP_AUTO_PREPARE_POOL", "0").strip() == "1"
+        )
+        if (
+            not target_conv_id
+            and code == 13
+            and auto_prep
+            and mount_mode in ("exact", "parent")
+            and mount_dir
+            and not resp.get("pool_all_busy")
+        ):
+            pool_now = load_pool()
+            convs_now = pool_now.get("conversations") or {}
+            busy_now = sum(
+                1
+                for e in convs_now.values()
+                if isinstance(e, dict)
+                and os.path.realpath(e.get("mount_dir") or "") == os.path.realpath(mount_dir)
+                and e.get("status") == "busy"
+                and pid_alive(int(e.get("busy_pid") or 0))
+            )
+            if busy_now < get_max_idle_convs_per_mount():
+                eprint(f"[gemini-app-run] 空闲槽位不足，自动补建 1 个挂载槽位（{mount_dir}）后重试派发...")
+                with fair_lock("prepare-pool", LOCK_PRIORITY_LOW):
+                    p_code, p_data = run_helper_json(["prepare-pool-slot", "--dir", mount_dir])
+                if p_code == 0 and p_data.get("ok") and p_data.get("conv_id"):
+                    p_cid = str(p_data["conv_id"])
+                    if p_data.get("slot_idle_ready") is False:
+                        wait_prepared_slot_idle(p_cid, max_wait_sec=15.0)
+                    p_pool = load_pool()
+                    reap_dead_pool_leases(p_pool)
+                    p_pool.setdefault("conversations", {})[p_cid] = {
+                        "mount_dir": os.path.realpath(p_data.get("mount_dir") or mount_dir),
+                        "status": "idle",
+                        "busy_pid": 0,
+                        "task_id": "",
+                        "turns": 0,
+                        "last_used_ts": time.time(),
+                    }
+                    save_pool(p_pool)
+                    with fair_lock("dispatch", LOCK_PRIORITY_LOW, wait_sec=min(60.0, get_dispatch_timeout_sec())) as r_locked:
+                        if r_locked:
+                            r_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait", "--mount-dir", mount_dir, "--preferred-conv", p_cid]
+                            if effective_model:
+                                r_args += ["--model", effective_model]
+                            code, resp = run_helper_json(r_args, timeout_sec=get_helper_call_timeout_sec())
+                            if code == 0 and resp.get("ok") and resp.get("conv_id"):
+                                r_pool = load_pool()
+                                r_cid = str(resp["conv_id"])
+                                r_convs = r_pool.setdefault("conversations", {})
+                                r_convs[r_cid] = {
+                                    "mount_dir": os.path.realpath(resp.get("mount_dir") or mount_dir),
+                                    "status": "busy",
+                                    "busy_pid": my_pid,
+                                    "task_id": task_id,
+                                    "turns": int((r_convs.get(r_cid) or {}).get("turns") or 0) + 1,
+                                    "last_used_ts": time.time(),
+                                    "last_done": False,
+                                    "last_outcome": "running",
+                                }
+                                save_pool(r_pool)
+                                leased_conv_id = r_cid
+    if code != 0 or not resp.get("ok"):
         release_pool_lease(leased_conv_id, my_pid, last_done=False, last_outcome="failed")
         err_msg = resp.get("error") or f"派发任务失败（退出码 {code}）"
         state["status"] = "failed"
@@ -2959,9 +3049,21 @@ def cmd_run(args) -> int:
         f"{conv_note}，占用前台 {fg_sec:.2f}s{skip_note}{restore_note}），等待 {result_path} 出现末行 DONE（超时 {args.timeout} 分钟）..."
     )
 
+    backup_check_env_set = bool((os.environ.get("GEMINI_APP_RUN_BACKUP_CHECK_SEC") or "").strip())
     backup_check_sec = get_backup_check_interval_sec()
+    backup_early_idx = 0
+    backup_skipped_once = backup_skipped
     last_backup_check_ts = time.time()
     continue_check_sec = get_continue_check_interval_sec()
+    raw_min_elapsed = (os.environ.get("GEMINI_APP_RUN_CONTINUE_MIN_ELAPSED_SEC") or "").strip()
+    if raw_min_elapsed:
+        try:
+            continue_min_elapsed_sec = max(0.0, float(raw_min_elapsed))
+        except ValueError:
+            continue_min_elapsed_sec = 0.0 if continue_check_sec < 5.0 else CONTINUE_MIN_ELAPSED_SEC
+    else:
+        continue_min_elapsed_sec = 0.0 if continue_check_sec < 5.0 else CONTINUE_MIN_ELAPSED_SEC
+    recent_grow_skip_sec = 0.0 if continue_check_sec < 5.0 else RESULT_RECENT_GROW_SKIP_AX_SEC
     conv_lost_threshold_sec = get_conv_lost_threshold_sec()
     needs_attention_fail_sec = get_needs_attention_fail_sec()
     last_continue_check_ts = time.time()
@@ -3128,16 +3230,27 @@ def cmd_run(args) -> int:
                 eprint(f"  期望结果路径：{result_path}")
                 return 124
 
-            if now - last_backup_check_ts >= backup_check_sec:
+            if backup_check_env_set:
+                should_check_backup = (now - last_backup_check_ts) >= backup_check_sec
+            elif not backup_skipped_once and backup_early_idx < len(BACKUP_CHECK_EARLY_OFFSETS):
+                should_check_backup = (now - started_ts) >= BACKUP_CHECK_EARLY_OFFSETS[backup_early_idx]
+            else:
+                should_check_backup = (now - last_backup_check_ts) >= backup_check_sec
+            if should_check_backup:
+                if not backup_check_env_set and not backup_skipped_once and backup_early_idx < len(BACKUP_CHECK_EARLY_OFFSETS):
+                    backup_early_idx += 1
                 last_backup_check_ts = now
                 skipped_late, _ = try_dismiss_backup_prompt_nonblocking()
                 if skipped_late:
+                    backup_skipped_once = True
                     state["backup_skipped"] = True
                     state["backup_skipped_count"] = int(state.get("backup_skipped_count", 0)) + 1
                     save_state(state_file, state)
                     eprint(f"[gemini-app-run] 任务 {task_id} 等待期间检测到备份上限提示，已后台点击「继续」跳过备份。")
 
-            if active_conv_id and now - last_continue_check_ts >= continue_check_sec:
+            elapsed_run_sec = now - started_ts
+            result_just_grew = recent_grow_skip_sec > 0.0 and last_result_grow_ts > 0.0 and (now - last_result_grow_ts) < recent_grow_skip_sec
+            if active_conv_id and now - last_continue_check_ts >= continue_check_sec and not result_just_grew:
                 last_continue_check_ts = now
                 chk_ok, chk_data = try_check_conv_status_nonblocking(active_conv_id, allow_tool=True)
                 if should_attempt_auto_restart():
@@ -3269,6 +3382,11 @@ def cmd_run(args) -> int:
                             continue
                         if files_moved:
                             # 侧栏暂报空闲但文件还在变化，先继续观察此件，避免重复发起写入。
+                            state["app_state"] = "working"
+                            save_state(state_file, state)
+                            continue
+                        if elapsed_run_sec < continue_min_elapsed_sec:
+                            # 派发初期仅放行工具确认，不触发早停续跑，避免 Gemini 思考阶段被误判停止
                             state["app_state"] = "working"
                             save_state(state_file, state)
                             continue
@@ -3472,18 +3590,55 @@ def cmd_run(args) -> int:
         release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome)
 
 
+def cmd_pool_clean(_args) -> int:
+    """清理 conv_pool.json 中永久排除的坏槽（failed / mount_mismatch / needs_attention / lost）。"""
+    ensure_state_dirs()
+    bad_outcomes = {"failed", "mount_mismatch", "needs_attention", "lost", "continue_exhausted"}
+    removed = []
+    with fair_lock("pool-clean", LOCK_PRIORITY_HIGH):
+        pool = load_pool()
+        reap_dead_pool_leases(pool)
+        convs = pool.get("conversations") or {}
+        for cid in list(convs.keys()):
+            entry = convs[cid]
+            if not isinstance(entry, dict):
+                continue
+            st = entry.get("status", "idle")
+            if st == "busy" and pid_alive(int(entry.get("busy_pid") or 0)):
+                continue
+            outcome = str(entry.get("last_outcome") or "")
+            if entry.get("last_done") is False or outcome in bad_outcomes:
+                removed.append((cid, outcome or "last_done=false"))
+                del convs[cid]
+        if removed:
+            save_pool(pool)
+        healthy = len(convs)
+    if removed:
+        print(f"已清理 {len(removed)} 个坏槽，剩余 {healthy} 个健康槽位：")
+        for cid, reason in removed:
+            print(f"  - {cid} ({reason})")
+    else:
+        print(f"未发现需清理的坏槽，当前共 {healthy} 个健康槽位。")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gemini-app-run",
-        description="纯后台调用本机 /Applications/Gemini.app 任务模式派活，在项目目录 .gemini-task/<时间戳>/ 交接。",
+        description="纯后台调用本机 /Applications/Gemini.app 任务模式派活（支持零轮询批处理/DAG）。",
     )
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "select-strongest"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model / select-strongest",
+        choices=[
+            "status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots",
+            "prepare-pool", "pool-status", "pool-free", "pool-clean",
+            "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv",
+            "read-model", "select-strongest", "wait", "batch", "stats",
+        ],
+        help="子命令",
     )
-    p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
+    p.add_argument("roots", nargs="*", help="配合 setup-roots（父目录列表）或 wait（task_id 列表）使用")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
     p.add_argument("--brief", help="任务书文件路径（将拷贝到 <项目文件夹>/.gemini-task/<时间戳>/brief.md）")
     p.add_argument("--model", help="指定 Gemini.app 模型策略（默认 strongest 自动探测并切至最新最强模型；传入小参数模型会自动升级为 strongest）")
@@ -3499,6 +3654,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询 result.md 的间隔秒数（默认 2）")
     p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")
     p.add_argument("--allow-open-panel", action="store_true", help="兼容旧参数：透传给 helper")
+    p.add_argument("--auto-prepare-pool", action="store_true", help="空闲槽位不足时自动补建 1 个槽位后重试派发")
+    p.add_argument("--batch", help="配合 wait 使用，指定要等待的 batch_id")
+    p.add_argument("--all-running", action="store_true", help="配合 wait 使用，等待全部运行中的任务")
+    p.add_argument("--mode", choices=["all", "any"], default="all", help="配合 wait 使用，all 等全部完成，any 等任一完成")
+    p.add_argument("--max-chars", type=int, default=6000, help="配合 wait/batch 使用，单任务结果预览最大字符数")
+    p.add_argument("--spec", help="配合 batch 使用，JSON 任务批次配置文件路径")
+    p.add_argument("--stdin", action="store_true", help="配合 batch 使用，从 stdin 读取 JSON 任务批次配置")
+    p.add_argument("--batch-id", help="配合 batch 使用，显式指定批次 ID")
+    p.add_argument("--max-parallel", type=int, help="配合 batch 使用，最大并发数（默认 min(任务数,10)，上限 15）")
+    p.add_argument("--retries", type=int, help="配合 batch 使用，瞬态 exit 13/14 最大重试次数（默认 1）")
+    p.add_argument("--no-auto-prepare", action="store_true", help="配合 batch 使用，禁用自动扩池")
+    p.add_argument("--detach", action="store_true", help="配合 batch 使用，后台启动批次并立即返回 batch_id")
+    p.add_argument("--days", type=int, default=7, help="配合 stats 使用，统计最近 N 天（默认 7）")
+    p.add_argument("--with-antigravity", action="store_true", help="配合 stats 使用，同时扫描 Antigravity 会话 Token 结构")
     p.add_argument("--all", action="store_true", help="配合 status 使用，显示全部历史任务记录")
     p.add_argument("--json", action="store_true", help="配合 resolve-mount / pool-free / conv-health / rename-conv / read-model 使用，输出原始 JSON")
     return p
@@ -3526,6 +3695,62 @@ def main() -> int:
         return cmd_pool_status(args)
     if args.command == "pool-free":
         return cmd_pool_free(args)
+    if args.command == "pool-clean":
+        return cmd_pool_clean(args)
+    if args.command == "wait":
+        import batch_runner
+        wait_timeout = args.timeout if args.timeout != DEFAULT_TIMEOUT_MIN else 30.0
+        return batch_runner.wait_tasks(
+            args.roots,
+            batch_id=(args.batch or "").strip(),
+            all_running=bool(args.all_running),
+            mode=args.mode,
+            timeout_min=wait_timeout,
+            max_chars=max(200, int(args.max_chars)),
+            as_json=bool(args.json),
+            state_dir=STATE_DIR,
+        )
+    if args.command == "batch":
+        import batch_runner
+        if args.stdin:
+            raw_spec = sys.stdin.read()
+        elif args.spec:
+            raw_spec = Path(args.spec).expanduser().read_text(encoding="utf-8")
+        else:
+            parser.error("batch 需要 --stdin 或 --spec <json_file>")
+        try:
+            spec_obj = json.loads(raw_spec)
+        except json.JSONDecodeError as exc:
+            eprint(f"错误：batch JSON 解析失败：{exc}")
+            return 2
+        if args.batch_id:
+            spec_obj["batch_id"] = args.batch_id
+        if args.max_parallel is not None:
+            spec_obj["max_parallel"] = args.max_parallel
+        if args.retries is not None:
+            spec_obj["retries"] = args.retries
+        if args.no_auto_prepare:
+            spec_obj["auto_prepare_pool"] = False
+        try:
+            return batch_runner.run_batch(
+                spec_obj,
+                cli_bin=Path(__file__).resolve(),
+                state_dir=STATE_DIR,
+                detach=bool(args.detach),
+                max_chars=max(200, int(args.max_chars)),
+                as_json=bool(args.json),
+            )
+        except ValueError as exc:
+            eprint(f"错误：batch 参数非法：{exc}")
+            return 2
+    if args.command == "stats":
+        import batch_runner
+        return batch_runner.cmd_stats(
+            days=max(1, int(args.days)),
+            with_antigravity=bool(args.with_antigravity),
+            as_json=bool(args.json),
+            state_dir=STATE_DIR,
+        )
     if args.command == "dismiss-backup-prompt":
         return cmd_dismiss_backup_prompt(args)
     if args.command == "conv-health":

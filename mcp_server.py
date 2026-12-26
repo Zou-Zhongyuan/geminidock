@@ -15,6 +15,10 @@ import uuid
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import batch_runner  # noqa: E402
+
 _DEFAULT_BIN = SCRIPT_DIR / "gemini-app-run"
 CLI_BIN = Path(
     os.environ.get("GEMINI_APP_RUN_BIN")
@@ -75,16 +79,16 @@ def _subprocess_env() -> dict[str, str]:
     return env
 
 
-SERVER_INFO = {"name": "gemini-app", "version": "1.2.0"}
+SERVER_INFO = {"name": "gemini-app", "version": "1.5.0"}
 PROTOCOL_VERSION = "2024-11-05"
+DEFAULT_MAX_RESULT_CHARS = 12000
 
 TOOLS = [
     {
         "name": "dispatch",
         "description": (
-            "向本机 Gemini App 任务模式派发新任务。默认最多等待 145 秒，超时未完成则保留后台进程并优雅返回"
-            " running 状态与 task_id/conv_id（不触发客户端 3 分钟报错）；传 background=true 可在 2.5 秒健康检查后立即后台返回。"
-            "等待期间同一连接的 status 查询不会被阻塞。"
+            "向本机 Gemini App 任务模式派发新任务（v1.5.0）。传 background=true 会立即返回 task_id 与 wait_cmd；"
+            "严禁使用定时器轮询！请紧跟调用后台命令执行 wait_cmd，完成将零 Token 自动唤醒。"
         ),
         "inputSchema": {
             "type": "object",
@@ -112,6 +116,43 @@ TOOLS = [
                 },
             },
             "required": ["dir", "brief_text"],
+        },
+    },
+    {
+        "name": "dispatch_batch",
+        "description": (
+            "一次性并发/DAG 派发多个独立或分阶段任务到本机 Gemini App（自动扩池、支持 depends_on、serial_group 与 {{task.<id>.result_path}} 占位符）。"
+            "返回 batch_id 与 wait_cmd；严禁使用定时器轮询，请直接调用后台命令执行 wait_cmd。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "description": "任务列表，每项含 dir、brief_text，可选 id、conv_id、model、timeout_min、depends_on、serial_group",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "dir": {"type": "string"},
+                            "brief_text": {"type": "string"},
+                            "conv_id": {"type": "string"},
+                            "model": {"type": "string"},
+                            "timeout_min": {"type": "number"},
+                            "depends_on": {"type": "array", "items": {"type": "string"}},
+                            "serial_group": {"type": "string"},
+                        },
+                        "required": ["dir", "brief_text"],
+                    },
+                },
+                "max_parallel": {"type": "integer", "description": "最大并发数（默认 8，上限 15）", "default": 8},
+                "auto_prepare_pool": {"type": "boolean", "description": "是否按并发宽度自动补建空闲槽位（默认 true）", "default": True},
+                "retries": {"type": "integer", "description": "瞬态 exit 13/14 自动重试次数（默认 1）", "default": 1},
+                "background": {"type": "boolean", "description": "是否异步返回 batch_id 与 wait_cmd（默认 true）", "default": True},
+                "wait_seconds": {"type": "number", "description": "同步模式下最多等待秒数（默认 145，上限 165）", "default": 145},
+                "max_result_chars": {"type": "integer", "description": "单任务 result.md 返回截断上限（默认 6000）", "default": 6000},
+            },
+            "required": ["tasks"],
         },
     },
     {
@@ -151,12 +192,15 @@ TOOLS = [
     },
     {
         "name": "status",
-        "description": "查看 gemini-app-run 任务状态；传入 task_id 时直接返回该任务结构化状态及已生成的 result.md 内容。",
+        "description": "查看 GeminiDock 单任务、多任务或批次状态（仅在需要即时检查或验收时调用，禁止配合定时器循环轮询）。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "all": {"type": "boolean", "description": "是否包含全部历史任务（未传 task_id 时生效）", "default": False},
-                "task_id": {"type": "string", "description": "可选，指定任务 ID（如 20261214-120416）或 PID 查询单任务详情与 result.md"},
+                "all": {"type": "boolean", "description": "是否包含全部历史任务（未传 task_id/task_ids/batch_id 时生效）", "default": False},
+                "task_id": {"type": "string", "description": "可选，指定任务 ID 或 PID 查询单任务详情与 result.md"},
+                "task_ids": {"type": "array", "items": {"type": "string"}, "description": "可选，一次查询多个任务状态"},
+                "batch_id": {"type": "string", "description": "可选，查询指定批次全部子任务状态与摘要"},
+                "max_result_chars": {"type": "integer", "description": "单个 result.md 文本截断上限（默认 12000）", "default": 12000},
             },
         },
     },
@@ -257,14 +301,18 @@ def _require_str_arg(args: dict, key: str) -> str:
 def _build_running_payload(pid: int, task_meta: dict, conv_id: str, log_path: Path, reason: str) -> dict:
     found_cid = conv_id or str(task_meta.get("conv_id") or "")
     result_path = str(task_meta.get("result_path") or "")
+    tid = str(task_meta.get("task_id") or "")
+    wait_target = tid or str(pid)
+    wait_cmd = f"gemini-app-run wait {wait_target}"
     return {
         "status": "running",
         "pid": pid,
-        "task_id": str(task_meta.get("task_id") or ""),
+        "task_id": tid,
         "conv_id": found_cid,
         "result_path": result_path,
         "log_path": str(log_path),
-        "message": reason,
+        "wait_cmd": wait_cmd,
+        "message": f"{reason} 禁止使用定时器轮询！请直接调用后台命令执行 `{wait_cmd}`，完成将零 Token 自动唤醒。",
     }
 
 
@@ -328,7 +376,7 @@ def _run_dispatch(
     if rc is None:
         # 仍在后台运行：短暂探测一次已落盘的 task_id/conv_id，若探测期间已退出则直接转入完成/报错分支
         if not task_meta:
-            probe_end = time.monotonic() + 0.5
+            probe_end = time.monotonic() + 1.5
             while time.monotonic() < probe_end:
                 rc = proc.poll()
                 if rc is not None:
@@ -404,45 +452,145 @@ def _find_task_by_id(tid: str) -> dict:
     return {}
 
 
-def _run_status(show_all: bool = False, task_id: str = "") -> dict:
+def _truncate_result(text: str, max_chars: int) -> tuple[str, bool]:
+    if not text or max_chars <= 0 or len(text) <= max_chars:
+        return text, False
+    head_len = max(1, int(max_chars * 0.65))
+    tail_len = max(1, max_chars - head_len)
+    omitted = len(text) - head_len - tail_len
+    return f"{text[:head_len]}\n\n... [已截断 {omitted} 字符，完整内容见 result_path] ...\n\n{text[-tail_len:]}", True
+
+
+def _single_task_status_payload(tid: str, max_chars: int) -> dict | None:
+    meta = _find_task_by_id(tid)
+    if not meta:
+        return None
+    status_val = str(meta.get("status") or meta.get("app_state") or "unknown")
+    error_val = str(meta.get("error") or "")
+    pid_raw = meta.get("pid")
+    try:
+        pid_int = int(pid_raw) if pid_raw is not None else 0
+    except (TypeError, ValueError):
+        pid_int = 0
+    if status_val in ("queued", "dispatching", "running") and pid_int > 0 and not _pid_alive(pid_int):
+        refreshed = _find_task_by_id(tid)
+        if refreshed:
+            meta = refreshed
+            status_val = str(meta.get("status") or meta.get("app_state") or "unknown")
+            error_val = str(meta.get("error") or "")
+        if status_val in ("queued", "dispatching", "running"):
+            status_val = "exited"
+            error_val = error_val or "轮询进程已异常退出"
+    result_path = str(meta.get("result_path") or "")
+    result_text, truncated = _truncate_result(_read_text_safe(result_path), max_chars)
+    payload = {
+        "task_id": str(meta.get("task_id") or tid),
+        "status": status_val,
+        "conv_id": meta.get("conv_id") or "",
+        "dir": meta.get("dir") or "",
+        "pid": meta.get("pid"),
+        "elapsed_sec": meta.get("elapsed_sec"),
+        "error": error_val,
+        "exit_code": meta.get("exit_code"),
+        "result_path": result_path,
+        "result": result_text,
+    }
+    if truncated:
+        payload["result_truncated"] = True
+    if meta.get("model_tier"):
+        payload["model_tier"] = str(meta["model_tier"])
+    return payload
+
+
+def _run_dispatch_batch(args: dict) -> dict:
+    raw_tasks = args.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise ValueError("tasks 必须是非空数组")
+    max_parallel = int(args.get("max_parallel", 8)) if args.get("max_parallel") is not None else 8
+    auto_prepare = bool(args.get("auto_prepare_pool", True))
+    retries = int(args.get("retries", 1)) if args.get("retries") is not None else 1
+    background = bool(args.get("background", True))
+    max_chars = int(args.get("max_result_chars", 6000)) if args.get("max_result_chars") is not None else 6000
+    spec = {
+        "tasks": raw_tasks,
+        "max_parallel": max_parallel,
+        "auto_prepare_pool": auto_prepare,
+        "retries": retries,
+    }
+    norm = batch_runner.validate_and_normalize_spec(spec)
+    batch_id = norm["batch_id"]
+    batches_dir = STATE_DIR / "batches"
+    batches_dir.mkdir(parents=True, exist_ok=True)
+    spec_path = batches_dir / f"{batch_id}.spec.json"
+    spec_path.write_text(json.dumps(norm, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    cmd = [
+        str(CLI_BIN),
+        "batch",
+        "--spec", str(spec_path),
+        "--batch-id", batch_id,
+        "--max-chars", str(max(200, max_chars)),
+        "--json",
+    ]
+    if background:
+        cmd.append("--detach")
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=_subprocess_env(), timeout=20)
+        text = (proc.stdout or proc.stderr or "").strip()
+        return {"isError": proc.returncode != 0, "content": [{"type": "text", "text": text or f"exit {proc.returncode}"}]}
+
+    effective_wait = min(max(0.5, float(_resolve_wait_seconds(args))), MAX_SYNC_WAIT_SECONDS)
+    cmd_detach = cmd + ["--detach"]
+    p_det = subprocess.run(cmd_detach, capture_output=True, text=True, env=_subprocess_env(), timeout=20)
+    if p_det.returncode != 0:
+        return {"isError": True, "content": [{"type": "text", "text": (p_det.stderr or p_det.stdout or "batch 启动失败").strip()}]}
+    state_file = batches_dir / f"{batch_id}.json"
+    deadline = time.monotonic() + effective_wait
+    while time.monotonic() < deadline:
+        bdata = _read_json_safe(state_file)
+        if bdata.get("status") in batch_runner.TERMINAL_BATCH_STATUSES:
+            return {"content": [{"type": "text", "text": json.dumps(bdata, ensure_ascii=False, indent=2)}]}
+        time.sleep(0.8)
+    bdata = _read_json_safe(state_file)
+    bdata["wait_cmd"] = f"gemini-app-run wait --batch {batch_id}"
+    bdata["message"] = (
+        f"批次仍在后台运行（已等待 {effective_wait:.0f}s），禁止使用定时器轮询！"
+        f"请调用后台命令执行 `{bdata['wait_cmd']}`。"
+    )
+    return {"content": [{"type": "text", "text": json.dumps(bdata, ensure_ascii=False, indent=2)}]}
+
+
+def _run_status(
+    show_all: bool = False,
+    task_id: str = "",
+    task_ids: list[str] | None = None,
+    batch_id: str = "",
+    max_result_chars: int = DEFAULT_MAX_RESULT_CHARS,
+) -> dict:
+    bid = (batch_id or "").strip()
+    if bid:
+        bfile = STATE_DIR / "batches" / f"{bid}.json"
+        if not bfile.is_file():
+            return {"isError": True, "content": [{"type": "text", "text": f"未找到批次记录：{bid}"}]}
+        bdata = _read_json_safe(bfile)
+        tasks = bdata.get("tasks") or []
+        bdata["tasks"] = batch_runner._attach_previews(tasks, max(200, int(max_result_chars)))
+        return {"content": [{"type": "text", "text": json.dumps(bdata, ensure_ascii=False, indent=2)}]}
+
+    if task_ids and isinstance(task_ids, list):
+        items = []
+        for t in task_ids:
+            t_str = str(t or "").strip()
+            if not t_str:
+                continue
+            p = _single_task_status_payload(t_str, max(200, int(max_result_chars)))
+            items.append(p if p is not None else {"task_id": t_str, "status": "not_found"})
+        return {"content": [{"type": "text", "text": json.dumps({"tasks": items}, ensure_ascii=False, indent=2)}]}
+
     tid = (task_id or "").strip()
     if tid:
-        meta = _find_task_by_id(tid)
-        if not meta:
+        payload = _single_task_status_payload(tid, max(200, int(max_result_chars)))
+        if payload is None:
             return {"isError": True, "content": [{"type": "text", "text": f"未找到任务记录：{tid}"}]}
-        status_val = str(meta.get("status") or meta.get("app_state") or "unknown")
-        error_val = str(meta.get("error") or "")
-        pid_raw = meta.get("pid")
-        try:
-            pid_int = int(pid_raw) if pid_raw is not None else 0
-        except (TypeError, ValueError):
-            pid_int = 0
-        if status_val in ("queued", "dispatching", "running") and pid_int > 0 and not _pid_alive(pid_int):
-            # 进程可能刚好写完终态后退出：复读一次，避免把刚完成的任务误报为 exited
-            refreshed = _find_task_by_id(tid)
-            if refreshed:
-                meta = refreshed
-                status_val = str(meta.get("status") or meta.get("app_state") or "unknown")
-                error_val = str(meta.get("error") or "")
-            if status_val in ("queued", "dispatching", "running"):
-                status_val = "exited"
-                error_val = error_val or "轮询进程已异常退出"
-        result_path = str(meta.get("result_path") or "")
-        result_text = _read_text_safe(result_path)
-        payload = {
-            "task_id": str(meta.get("task_id") or tid),
-            "status": status_val,
-            "conv_id": meta.get("conv_id") or "",
-            "dir": meta.get("dir") or "",
-            "pid": meta.get("pid"),
-            "elapsed_sec": meta.get("elapsed_sec"),
-            "error": error_val,
-            "exit_code": meta.get("exit_code"),
-            "result_path": result_path,
-            "result": result_text,
-        }
-        if meta.get("model_tier"):
-            payload["model_tier"] = str(meta["model_tier"])
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
     cmd = [str(CLI_BIN), "status"]
@@ -497,6 +645,8 @@ def handle_request(req: dict) -> dict | None:
                     wait_seconds=_resolve_wait_seconds(args),
                     model=str(args.get("model") or ""),
                 )
+            elif name == "dispatch_batch":
+                res = _run_dispatch_batch(args)
             elif name == "followup":
                 res = _run_dispatch(
                     _require_str_arg(args, "dir"),
@@ -508,9 +658,17 @@ def handle_request(req: dict) -> dict | None:
                     model=str(args.get("model") or ""),
                 )
             elif name == "status":
+                raw_tids = args.get("task_ids")
+                if raw_tids is not None and not isinstance(raw_tids, list):
+                    raise ValueError("task_ids 必须是字符串数组")
+                raw_max = args.get("max_result_chars")
+                max_chars = int(raw_max) if raw_max is not None else DEFAULT_MAX_RESULT_CHARS
                 res = _run_status(
                     bool(args.get("all", False)),
                     task_id=str(args.get("task_id") or ""),
+                    task_ids=raw_tids,
+                    batch_id=str(args.get("batch_id") or ""),
+                    max_result_chars=max_chars,
                 )
             else:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}

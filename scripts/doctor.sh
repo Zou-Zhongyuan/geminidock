@@ -215,6 +215,12 @@ PY
   fi
 fi
 
+if [[ -f "${INSTALL_DIR}/batch_runner.py" ]]; then
+  ok "零轮询并行/DAG 编排器就绪: ${INSTALL_DIR}/batch_runner.py"
+else
+  fail "缺少 ${INSTALL_DIR}/batch_runner.py"
+fi
+
 echo ""
 echo "7. 可选联网网关 (desktop-commander)"
 if launchctl list "com.gemini-app.mcp-gateway" >/dev/null 2>&1; then
