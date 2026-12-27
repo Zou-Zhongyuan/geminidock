@@ -4359,6 +4359,50 @@ function run(argv) {
         ok_good, issues_good = mod.check_result_quality(res_good, brief_f, self.child_a)
         self.assertTrue(ok_good, issues_good)
 
+    def test_quality_gate_bullet_verification_section_passes(self):
+        """回归验证：列表式 `- 验证：` / `* 验证：` 带数字证据应通过，无数字时不得吞入后续列表章节的数字。"""
+        mod = self._load_cli_module(self.state_dir)
+        brief_f = self.root / "q_brief_bullet_pass.md"
+        brief_f.write_text("任务说明\n\n## 怎么算过\n- 单测全部通过\n", encoding="utf-8")
+
+        for idx, sample in enumerate(
+            [
+                "状态: ok\n- 结果：已完成\n- 改动：修改 3 处\n- 验证：运行 12 个单测全部通过\n- 没做完：无\n- 要我接手：无\nDONE\n",
+                "状态: ok\n* 结果：已完成\n* 改动：修改 3 处\n* 验证：运行 8 个单测全部通过\n* 没做完：无\n* 要我接手：无\nDONE\n",
+            ]
+        ):
+            p = self.root / f"q_res_bullet_good_{idx}.md"
+            p.write_text(sample, encoding="utf-8")
+            ok, issues = mod.check_result_quality(p, brief_f, self.child_a)
+            self.assertTrue(ok, (idx, issues))
+
+        res_bullet_no_digit = self.root / "q_res_bullet_bad.md"
+        res_bullet_no_digit.write_text(
+            "状态: ok\n- 结果：已完成\n- 验证：已目检通过，未运行测试\n- 改动：修改 3 处逻辑\n- 没做完：无\n- 要我接手：无\nDONE\n",
+            encoding="utf-8",
+        )
+        ok_bad, issues_bad = mod.check_result_quality(res_bullet_no_digit, brief_f, self.child_a)
+        self.assertFalse(ok_bad, issues_bad)
+        self.assertTrue(any("验证" in item and "数字" in item for item in issues_bad), issues_bad)
+
+    def test_quality_gate_heading_verification_stops_at_bullet_section(self):
+        """回归验证：无数字的 `## 验证` 后跟带数字的列表式 `- 改动：` / `* 改动：` 时必须判定为证据不足。"""
+        mod = self._load_cli_module(self.state_dir)
+        brief_f = self.root / "q_brief_bullet_stop.md"
+        brief_f.write_text("任务说明\n\n## 怎么算过\n- 单测全部通过\n", encoding="utf-8")
+
+        for idx, sample in enumerate(
+            [
+                "状态: ok\n\n## 结果\n已完成\n\n## 验证\n已目检通过，未运行测试\n\n- 改动：修改 3 处逻辑\n- 没做完：无\n- 要我接手：无\n\nDONE\n",
+                "状态: ok\n\n## 结果\n已完成\n\n## 验证\n已目检通过，未运行测试\n\n* 改动：修改 3 处逻辑\n* 没做完：无\n* 要我接手：无\n\nDONE\n",
+            ]
+        ):
+            p = self.root / f"q_res_heading_bullet_stop_{idx}.md"
+            p.write_text(sample, encoding="utf-8")
+            ok, issues = mod.check_result_quality(p, brief_f, self.child_a)
+            self.assertFalse(ok, f"sample {idx} should fail")
+            self.assertTrue(any("验证" in item and "数字" in item for item in issues), (idx, issues))
+
     def test_cli_rejects_non_finite_timeout_and_poll_and_bad_env_int(self):
         env = self._base_env(connected=[self.parent_a])
         for bad_args in (

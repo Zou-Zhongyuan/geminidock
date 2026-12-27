@@ -1476,9 +1476,15 @@ def check_result_quality(result_path: Path, brief_path: Path, project_dir: Path)
                 if not (project_dir / rel).exists():
                     issues.append(f"验收要求的文件不存在：{rel}")
             if re.search(r"(测试|单测|pytest|test|通过)", criteria, re.IGNORECASE):
+                ver_stop = (
+                    r"(?=^\s*(?:#{1,6}\s+|(?:[-*]\s*)?\*\*(?:结果|改动|验证|没做完|要我接手)(?:\*\*|\s*[:：]|\s*$)"
+                    r"|(?:[-*]\s*)?(?:结果|改动|没做完|要我接手)(?:\s*[:：]|\s*$))|\Z)"
+                )
                 ver_m = re.search(
-                    r"(?ms)^\s*(?:#{1,6}\s+|\*\*)?验证(?:\*\*|\s*[:：]|\s*$)(.*?)"
-                    r"(?=^\s*(?:#{1,6}\s+|\*\*(?:结果|改动|验证|没做完|要我接手)(?:\*\*|\s*[:：]|\s*$)|(?:结果|改动|没做完|要我接手)\s*[:：])|\Z)",
+                    r"(?ms)^\s*(?:#{1,6}\s+|\*\*)?验证(?:\*\*|\s*[:：]|\s*$)(.*?)" + ver_stop,
+                    text,
+                ) or re.search(
+                    r"(?ms)^\s*[-*]\s*(?:\*\*)?验证(?:\*\*|\s*[:：]|\s*$)(.*?)" + ver_stop,
                     text,
                 )
                 ver_body = ver_m.group(1) if ver_m else ""
