@@ -105,6 +105,29 @@ class McpServerTests(unittest.TestCase):
                 os.environ[k] = v
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+
+    def test_legacy_duplicate_task_id_requires_pid(self):
+        for pid, folder in ((12345, "/a"), (12346, "/b")):
+            (self.state_dir / "tasks" / f"legacy-{pid}.json").write_text(json.dumps({
+                "task_id": "legacy", "pid": pid, "status": "done", "dir": folder}))
+        result = mcp_server._run_status(task_id="legacy")
+        self.assertTrue(result.get("isError"), result)
+        self.assertIn("12345", result["content"][0]["text"])
+        self.assertIn("12346", result["content"][0]["text"])
+        for pid, folder in ((12345, "/a"), (12346, "/b")):
+            result = mcp_server._run_status(task_id=str(pid))
+            self.assertFalse(result.get("isError"), result)
+            self.assertEqual(json.loads(result["content"][0]["text"])["dir"], folder)
+
+    def test_folder_menu_opt_in_in_mcp(self):
+        from unittest.mock import patch
+        with patch.object(mcp_server, "_run_dispatch", return_value={"content": []}) as dispatch:
+            for opt in (False, True):
+                mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "dispatch", "arguments": {
+                        "dir": str(self.tmp), "brief_text": "test", "allow_folder_menu": opt}}})
+                self.assertIs(dispatch.call_args.kwargs["allow_folder_menu"], opt)
+
     def test_tools_list_schema(self) -> None:
         resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = {t["name"]: set(t["inputSchema"]["properties"].keys()) for t in resp["result"]["tools"]}

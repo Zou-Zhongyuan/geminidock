@@ -90,6 +90,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
+                "allow_folder_menu": {"type": "boolean", "description": "显式允许无可用槽位时通过 Gemini 文件夹菜单新建会话（可能短暂显示菜单）；默认 false", "default": False},
                 "brief_text": {"type": "string", "description": "任务书正文内容"},
                 "timeout": {"type": "number", "description": "后台任务自身总超时（分钟），默认 15", "default": 15},
                 "timeout_min": {
@@ -276,6 +277,7 @@ def _run_dispatch(
     background: bool = False,
     wait_seconds: float = DEFAULT_WAIT_SECONDS,
     model: str = "",
+    allow_folder_menu: bool = False,
 ) -> dict:
     briefs_dir = STATE_DIR / "mcp-briefs"
     logs_dir = STATE_DIR / "mcp-logs"
@@ -293,6 +295,8 @@ def _run_dispatch(
     cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", str(brief_path), "--timeout", str(timeout)]
     if conv_id:
         cmd.extend(["--conv-id", conv_id])
+    elif allow_folder_menu:
+        cmd.append("--allow-folder-menu")
     if (model or "").strip():
         cmd.extend(["--model", model.strip()])
 
@@ -390,24 +394,24 @@ def _find_task_by_id(tid: str) -> dict:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir() or not tid:
         return {}
-    exact = tasks_dir / f"{tid}.json"
-    if exact.is_file():
-        return _read_json_safe(exact)
-    for path in sorted(tasks_dir.glob(f"{tid}*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
-        data = _read_json_safe(path)
-        if str(data.get("task_id") or "") == tid:
-            return data
-    for path in sorted(tasks_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
-        data = _read_json_safe(path)
-        if str(data.get("task_id") or "") == tid or str(data.get("pid") or "") == tid:
-            return data
-    return {}
+    # 不按 mtime 猜测旧版重复 task_id 对应哪个项目。整数 PID 仍兼容旧调用。
+    records = [_read_json_safe(path) for path in tasks_dir.glob("*.json")]
+    matches = [d for d in records if str(d.get("task_id") or "") == tid]
+    if not matches and tid.isdecimal():
+        matches = [d for d in records if str(d.get("pid") or "") == tid]
+    if len(matches) > 1:
+        raise ValueError(f"任务标识 {tid} 存在多个记录，无法安全选取；请核对 PID/目录："
+                         + ", ".join(f"PID={d.get('pid')} dir={d.get('dir')}" for d in matches))
+    return matches[0] if matches else {}
 
 
 def _run_status(show_all: bool = False, task_id: str = "") -> dict:
     tid = (task_id or "").strip()
     if tid:
-        meta = _find_task_by_id(tid)
+        try:
+            meta = _find_task_by_id(tid)
+        except ValueError as exc:
+            return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
         if not meta:
             return {"isError": True, "content": [{"type": "text", "text": f"未找到任务记录：{tid}"}]}
         status_val = str(meta.get("status") or meta.get("app_state") or "unknown")
@@ -419,7 +423,10 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
             pid_int = 0
         if status_val in ("queued", "dispatching", "running") and pid_int > 0 and not _pid_alive(pid_int):
             # 进程可能刚好写完终态后退出：复读一次，避免把刚完成的任务误报为 exited
-            refreshed = _find_task_by_id(tid)
+            try:
+                refreshed = _find_task_by_id(tid)
+            except ValueError as exc:
+                return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             if refreshed:
                 meta = refreshed
                 status_val = str(meta.get("status") or meta.get("app_state") or "unknown")
@@ -493,6 +500,7 @@ def handle_request(req: dict) -> dict | None:
                     _require_str_arg(args, "dir"),
                     _require_str_arg(args, "brief_text"),
                     _resolve_timeout_minutes(args),
+                    allow_folder_menu=args.get("allow_folder_menu") is True,
                     background=bool(args.get("background", False)),
                     wait_seconds=_resolve_wait_seconds(args),
                     model=str(args.get("model") or ""),
