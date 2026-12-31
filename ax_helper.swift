@@ -121,17 +121,36 @@ struct JSONResult: Codable {
     var window_unavailable_reason: String?
 }
 
+func sanitizeFiniteDouble(_ v: Double?) -> Double? {
+    guard let val = v, val.isFinite else { return nil }
+    return val
+}
+
+func sanitizeJSONResult(_ res: JSONResult) -> JSONResult {
+    var out = res
+    out.foreground_sec = sanitizeFiniteDouble(res.foreground_sec)
+    out.restore_sec = sanitizeFiniteDouble(res.restore_sec)
+    out.sidebar_scroll_before = sanitizeFiniteDouble(res.sidebar_scroll_before)
+    out.sidebar_scroll_after = sanitizeFiniteDouble(res.sidebar_scroll_after)
+    if let timings = res.step_timings_ms {
+        let cleaned = timings.filter { $0.value.isFinite }
+        out.step_timings_ms = cleaned.isEmpty ? nil : cleaned
+    }
+    return out
+}
+
 func emitAndExit(_ res: JSONResult) -> Never {
     releaseDisplaySleepAssertion()
+    let cleanRes = sanitizeJSONResult(res)
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.withoutEscapingSlashes]
-    if let data = try? encoder.encode(res), let s = String(data: data, encoding: .utf8) {
+    if let data = try? encoder.encode(cleanRes), let s = String(data: data, encoding: .utf8) {
         print(s)
     } else {
-        print("{\"ok\":\(res.ok),\"code\":\(res.code)}")
+        print("{\"ok\":\(cleanRes.ok),\"code\":\(cleanRes.code)}")
     }
     fflush(stdout)
-    exit(Int32(res.code))
+    exit(Int32(cleanRes.code))
 }
 
 // MARK: - Path & Plist Connected Folder Helpers
@@ -376,17 +395,31 @@ func axActions(_ el: AXUIElement) -> [String] {
     return []
 }
 
+func asAXUIElement(_ obj: AnyObject?) -> AXUIElement? {
+    guard let raw = obj, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+    return (raw as! AXUIElement)
+}
+
+func asAXUIElementArray(_ obj: AnyObject?) -> [AXUIElement] {
+    return (obj as? [AnyObject])?.compactMap(asAXUIElement) ?? []
+}
+
+func asAXValue(_ obj: AnyObject?) -> AXValue? {
+    guard let raw = obj, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+    return (raw as! AXValue)
+}
+
 func axChildren(_ el: AXUIElement) -> [AXUIElement] {
-    return axAttr(el, kAXChildrenAttribute) as? [AXUIElement] ?? []
+    return asAXUIElementArray(axAttr(el, kAXChildrenAttribute))
 }
 
 func axFrame(_ el: AXUIElement) -> CGRect? {
     var pt = CGPoint.zero
     var sz = CGSize.zero
-    guard let pVal = axAttr(el, kAXPositionAttribute),
-          let sVal = axAttr(el, kAXSizeAttribute) else { return nil }
-    guard AXValueGetValue(pVal as! AXValue, .cgPoint, &pt),
-          AXValueGetValue(sVal as! AXValue, .cgSize, &sz) else { return nil }
+    guard let pVal = asAXValue(axAttr(el, kAXPositionAttribute)),
+          let sVal = asAXValue(axAttr(el, kAXSizeAttribute)) else { return nil }
+    guard AXValueGetValue(pVal, .cgPoint, &pt),
+          AXValueGetValue(sVal, .cgSize, &sz) else { return nil }
     return CGRect(origin: pt, size: sz)
 }
 
@@ -465,7 +498,7 @@ func ensureGeminiRunning() -> NSRunningApplication? {
 }
 
 func getMainWindow(_ axApp: AXUIElement) -> AXUIElement? {
-    let windows = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    let windows = asAXUIElementArray(axAttr(axApp, kAXWindowsAttribute))
     let candidates = windows.filter { w in
         let sub = axString(w, kAXSubroleAttribute)
         let id = axString(w, "AXIdentifier")
@@ -480,7 +513,7 @@ func getMainWindow(_ axApp: AXUIElement) -> AXUIElement? {
 }
 
 func getOpenPanel(_ axApp: AXUIElement) -> AXUIElement? {
-    let windows = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    let windows = asAXUIElementArray(axAttr(axApp, kAXWindowsAttribute))
     return windows.first { axString($0, "AXIdentifier") == "open-panel" }
 }
 
@@ -1125,9 +1158,9 @@ func ensureMainWindowDetailed(_ axApp: AXUIElement, app: NSRunningApplication) -
     // 仅在真正完全没有主窗口（如用户 ⌘W 关窗或冷启动未建窗）时后台建窗，并立即保持隐藏或最小化，避免停留在屏幕上。
     let wasHidden = app.isHidden
     var created = false
-    if let mb = axAttr(axApp, kAXMenuBarAttribute) {
+    if let mb = asAXUIElement(axAttr(axApp, kAXMenuBarAttribute)) {
         let openTitles = Set(["打开应用", "Open App", "Open Gemini"])
-        if let openItem = axFind(mb as! AXUIElement, maxDepth: 4, pred: { openTitles.contains(axString($0, kAXTitleAttribute)) }) {
+        if let openItem = axFind(mb, maxDepth: 4, pred: { openTitles.contains(axString($0, kAXTitleAttribute)) }) {
             axPress(openItem)
             created = waitUntil(timeoutSec: kWindowAppearTimeoutSec, intervalMs: 120) { getMainWindow(axApp) != nil }
         }
@@ -1498,8 +1531,7 @@ func axDouble(_ el: AXUIElement, _ name: String) -> Double? {
 }
 
 func axParent(_ el: AXUIElement) -> AXUIElement? {
-    guard let obj = axAttr(el, kAXParentAttribute) else { return nil }
-    return (obj as! AXUIElement)
+    return asAXUIElement(axAttr(el, kAXParentAttribute))
 }
 
 func isElementOrRowSelected(_ btn: AXUIElement) -> (btnSelected: Bool, btnValueSelected: Bool, parentRowSelected: Bool) {
@@ -1580,8 +1612,8 @@ func findSidebarScrollArea(_ mw: AXUIElement) -> AXUIElement? {
 
 func findSidebarVerticalScrollBar(_ mw: AXUIElement) -> AXUIElement? {
     guard let area = findSidebarScrollArea(mw) else { return nil }
-    if let obj = axAttr(area, kAXVerticalScrollBarAttribute) {
-        return (obj as! AXUIElement)
+    if let sb = asAXUIElement(axAttr(area, kAXVerticalScrollBarAttribute)) {
+        return sb
     }
     return axFind(area, maxDepth: 3, pred: { el in
         axString(el, kAXRoleAttribute) == "AXScrollBar" &&
@@ -1863,9 +1895,9 @@ func selectReusableMountedConversation(
 
 func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
     var triggered = false
-    if let mb = axAttr(axApp, kAXMenuBarAttribute) {
+    if let mb = asAXUIElement(axAttr(axApp, kAXMenuBarAttribute)) {
         let titles = Set(["发起新对话", "New Chat", "New chat"])
-        if let item = axFind(mb as! AXUIElement, maxDepth: 4, pred: { titles.contains(axString($0, kAXTitleAttribute)) }) {
+        if let item = axFind(mb, maxDepth: 4, pred: { titles.contains(axString($0, kAXTitleAttribute)) }) {
             if axPress(item) == .success { triggered = true }
         }
     }
@@ -1891,8 +1923,8 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
     if !isInTaskMode(curWin) {
         if let taskBtn = axFind(curWin, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) {
             axPress(taskBtn)
-        } else if let mb = axAttr(axApp, kAXMenuBarAttribute),
-                  let swItem = axFind(mb as! AXUIElement, maxDepth: 4, pred: {
+        } else if let mb = asAXUIElement(axAttr(axApp, kAXMenuBarAttribute)),
+                  let swItem = axFind(mb, maxDepth: 4, pred: {
                       let t = axString($0, kAXTitleAttribute)
                       return t == "切换到任务" || t.lowercased().contains("switch to task")
                   }) {
@@ -1986,11 +2018,9 @@ func modelMatches(_ actual: String, target: String) -> Bool {
 }
 
 func findNextModelMenuItem(_ axApp: AXUIElement) -> AXUIElement? {
-    guard let mbObj = axAttr(axApp, kAXMenuBarAttribute),
-          CFGetTypeID(mbObj) == AXUIElementGetTypeID() else {
+    guard let menuBar = asAXUIElement(axAttr(axApp, kAXMenuBarAttribute)) else {
         return nil
     }
-    let menuBar = mbObj as! AXUIElement
     return axFind(menuBar, maxDepth: 6, pred: { el in
         let t = axString(el, kAXTitleAttribute)
         return t == "下一个模型" || t.lowercased() == "next model"
@@ -2225,8 +2255,8 @@ func captureDesktopSnapshot(app: NSRunningApplication, axApp: AXUIElement, mw: A
        !fm.isTerminated {
         prevApp = fm
         let prevAXApp = AXUIElementCreateApplication(fm.processIdentifier)
-        if let focusedObj = axAttr(prevAXApp, kAXFocusedUIElementAttribute) {
-            prevFocused = (focusedObj as! AXUIElement)
+        if let focusedEl = asAXUIElement(axAttr(prevAXApp, kAXFocusedUIElementAttribute)) {
+            prevFocused = focusedEl
         }
     }
     return DesktopSnapshot(
@@ -2725,7 +2755,10 @@ if cmd == "plan-desktop-restore" {
     var hasPrevFocus = false
     var i = 1
     while i < args.count {
-        if args[i] == "--gemini-state", i + 1 < args.count {
+        if args[i] == "--gemini-state" {
+            guard i + 1 < args.count else {
+                emitAndExit(JSONResult(ok: false, code: 2, error: "--gemini-state 缺少参数值"))
+            }
             geminiState = args[i + 1]
             i += 2
         } else if args[i] == "--has-prev-app" {
@@ -2783,6 +2816,23 @@ if cmd == "self-test-allow-button" {
         code: 0,
         message: matched ? "matched" : "not_matched",
         tool_allowed: matched ? "matched" : nil
+    ))
+}
+
+if cmd == "self-test-json-sanitize" {
+    emitAndExit(JSONResult(
+        ok: true,
+        code: 0,
+        message: "sanitized_ok",
+        foreground_sec: Double.nan,
+        restore_sec: Double.infinity,
+        sidebar_scroll_before: -Double.infinity,
+        sidebar_scroll_after: 0.42,
+        step_timings_ms: [
+            "valid_ms": 12.5,
+            "nan_ms": Double.nan,
+            "inf_ms": Double.infinity,
+        ]
     ))
 }
 
@@ -3357,7 +3407,7 @@ if cmd == "prepare-pool-slot" {
         let idleWaitSec: Double = {
             if let raw = ProcessInfo.processInfo.environment["GEMINI_APP_RUN_PREPARE_IDLE_WAIT_SEC"],
                let val = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-               val >= 0.0 {
+               val.isFinite && val >= 0.0 {
                 return val
             }
             return 25.0
@@ -4309,10 +4359,11 @@ if cmd == "stop-conv" || cmd == "click-stop" {
         if args[i] == "--conv-id", i + 1 < args.count {
             convId = args[i + 1]
             i += 2
-        } else if args[i] == "--wait-sec", i + 1 < args.count {
-            if let v = Double(args[i + 1]), v > 0 {
-                waitSec = v
+        } else if args[i] == "--wait-sec" {
+            guard i + 1 < args.count, let v = Double(args[i + 1]), v.isFinite && v > 0 else {
+                emitAndExit(JSONResult(ok: false, code: 2, error: "\(cmd) 的 --wait-sec 必须是大于 0 的有限数字", stopped: false))
             }
+            waitSec = v
             i += 2
         } else {
             i += 1
@@ -4445,14 +4496,18 @@ if cmd == "stop-conv" || cmd == "click-stop" {
             ))
         }
     }
-    // 依据: 每 200ms 轮询一次 stop_button 与侧边栏忙态，确认会话真正停下。
+    // 依据: 每 200ms 轮询一次 stop_button 与侧边栏忙态，每次刷新侧栏项避免旧句柄误判；侧栏不可见时仅以 stop_button 为准。
     let stoppedOk = waitUntil(timeoutSec: waitSec, intervalMs: 200) {
         guard let wNow = getMainWindow(axApp) else { return false }
         let hasStopNow = findStopButton(wNow) != nil
-        let descNow = axString(btnNow, kAXDescriptionAttribute)
-        return !hasStopNow && !isSidebarItemBusy(descNow)
+        if let itemNow = findSidebarConversationById(wNow, convId: convId) {
+            return !hasStopNow && !isSidebarItemBusy(itemNow.desc)
+        }
+        return !hasStopNow
     }
-    let descAfter = axString(btnNow, kAXDescriptionAttribute)
+    let mwAfter = getMainWindow(axApp)
+    let hasStopAfter = mwAfter.map { findStopButton($0) != nil } ?? false
+    let descAfter = mwAfter.flatMap { findSidebarConversationById($0, convId: convId)?.desc } ?? ""
     if stoppedOk {
         finishStop(JSONResult(
             ok: true,
@@ -4475,7 +4530,7 @@ if cmd == "stop-conv" || cmd == "click-stop" {
         conv_found: true,
         in_progress: true,
         sidebar_busy: isSidebarItemBusy(descAfter),
-        has_stop_button: true,
+        has_stop_button: hasStopAfter,
         sidebar_desc: descAfter,
         stopped: false
     ))
@@ -4765,7 +4820,7 @@ if cmd == "rename-conv" {
            }) {
             return sheet
         }
-        for win in (axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []) {
+        for win in asAXUIElementArray(axAttr(axApp, kAXWindowsAttribute)) {
             let sub = axString(win, kAXSubroleAttribute)
             let role = axString(win, kAXRoleAttribute)
             if sub == "AXDialog" || sub == "AXSystemDialog" || role == "AXSheet" || role == "AXDialog" {
