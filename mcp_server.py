@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import concurrent.futures
-import glob
 import json
 import math
 import os
@@ -474,31 +473,32 @@ def _find_task_by_id(tid: str) -> dict:
         tasks_root = tasks_dir.resolve()
     except OSError:
         return {}
-    exact = tasks_dir / f"{tid}.json"
-    if exact.is_file() and _is_within_dir(exact, tasks_root):
-        return _read_json_safe(exact)
-    # 快路径：gemini-app-run 落盘文件名为 {task_id}-{pid}.json，使用 glob.escape 免疫通配符注入
-    prefix_pat = f"{glob.escape(tid)}*.json"
-    for path in sorted(tasks_dir.glob(prefix_pat), key=_safe_mtime, reverse=True):
+    # 扫描 tasks 目录并校验目录边界（防符号链接逃逸）；不按 mtime 猜测旧版重复 task_id 对应哪个项目。整数 PID 仍兼容旧调用。
+    records: list[dict] = []
+    for path in tasks_dir.glob("*.json"):
         if not _is_within_dir(path, tasks_root):
             continue
         data = _read_json_safe(path)
-        if str(data.get("task_id") or "") == tid:
-            return data
-    # 兜底：按 PID 查找（同样校验目录边界，防止符号链接逃逸）
-    for path in sorted(tasks_dir.glob("*.json"), key=_safe_mtime, reverse=True):
-        if not _is_within_dir(path, tasks_root):
-            continue
-        data = _read_json_safe(path)
-        if str(data.get("task_id") or "") == tid or str(data.get("pid") or "") == tid:
-            return data
-    return {}
+        if data:
+            records.append(data)
+    matches = [d for d in records if str(d.get("task_id") or "") == tid]
+    if not matches and tid.isdecimal():
+        matches = [d for d in records if str(d.get("pid") or "") == tid]
+    if len(matches) > 1:
+        raise ValueError(
+            f"任务标识 {tid} 存在多个记录，无法安全选取；请核对 PID/目录："
+            + ", ".join(f"PID={d.get('pid')} dir={d.get('dir')}" for d in matches)
+        )
+    return matches[0] if matches else {}
 
 
 def _run_status(show_all: bool = False, task_id: str = "") -> dict:
     tid = (task_id or "").strip()
     if tid:
-        meta = _find_task_by_id(tid)
+        try:
+            meta = _find_task_by_id(tid)
+        except ValueError as exc:
+            return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
         if not meta:
             return {"isError": True, "content": [{"type": "text", "text": f"未找到任务记录：{tid}"}]}
         status_val = str(meta.get("status") or meta.get("app_state") or "unknown")
@@ -510,7 +510,10 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
             pid_int = 0
         if status_val in ("queued", "dispatching", "running") and pid_int > 0 and not _pid_alive(pid_int):
             # 进程可能刚好写完终态后退出：复读一次，避免把刚完成的任务误报为 exited
-            refreshed = _find_task_by_id(tid)
+            try:
+                refreshed = _find_task_by_id(tid)
+            except ValueError as exc:
+                return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             if refreshed:
                 meta = refreshed
                 status_val = str(meta.get("status") or meta.get("app_state") or "unknown")

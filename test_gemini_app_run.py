@@ -2092,6 +2092,124 @@ function run(argv) {
         logs = self._read_logs()
         self.assertEqual(len([e for e in logs if e.get("cmd") == "dispatch"]), 1, logs)
 
+
+    def test_cross_project_task_ids_are_unique(self):
+        """并行不同项目，即便同一秒也不可产生相同 task_id。"""
+        other = self.parent_a / "second"
+        other.mkdir()
+        env = self._base_env(connected=[self.parent_a], extra={"GEMINI_APP_RUN_RESERVE_SEC": "0"})
+        cmd = lambda d: [str(CLI_BIN), "--dir", str(d), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5"]
+        a = subprocess.Popen(cmd(self.child_a), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        b = subprocess.Popen(cmd(other), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        ao, ae = a.communicate(timeout=30)
+        bo, be = b.communicate(timeout=30)
+        self.assertEqual((a.returncode, b.returncode), (0, 0), (ao, ae, bo, be))
+        states = [json.loads(p.read_text()) for p in (self.state_dir / "tasks").glob("*.json")]
+        self.assertEqual(len(states), 2)
+        self.assertEqual(len({st["task_id"] for st in states}), 2)
+        self.assertEqual({st["dir"] for st in states}, {str(self.child_a), str(other)})
+
+    def test_followup_waits_for_done_ui_to_settle(self):
+        cid = "sidebar.conversation.c_ready"
+        self.state_dir.mkdir()
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({"conversations": {
+            cid: {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0,
+                  "last_done": True, "last_outcome": "done", "turns": 1,
+                  "reserved_until": time.time() + 60, "last_used_ts": time.time()}
+        }}))
+        env = self._base_env(connected=[self.parent_a], extra={
+            "FAKE_CONV_STATUS_SEQ": json.dumps(["busy", "busy", "idle"]),
+            "FAKE_CONTINUE_DONE_ON_CALL": "1", "FAKE_CONTINUE_RESULT_DIR": str(self.child_a),
+            "GEMINI_APP_FOLLOWUP_READY_WAIT_SEC": "5"})
+        p = subprocess.run([str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
+                            "--conv-id", cid, "--timeout", "1", "--poll", "0.5"],
+                           env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        logs = self._read_logs()
+        sends = [r for r in logs if r["cmd"] == "continue-conv"]
+        self.assertEqual(len(sends), 1, logs)
+        self.assertEqual(sends[0]["conv_id"], cid)
+        self.assertGreaterEqual(len([r for r in logs if r["cmd"] == "conv-status"]), 3)
+
+
+
+    def test_locally_busy_lease_retries_even_if_helper_reports_zero_busy(self):
+        cid = "sidebar.conversation.c_active"
+        self.state_dir.mkdir()
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({"conversations": {
+            cid: {"mount_dir": str(self.parent_a), "status": "busy", "busy_pid": os.getpid(),
+                  "last_done": False, "last_outcome": "running", "turns": 1}
+        }}))
+        env = self._base_env(connected=[self.parent_a], extra={
+            "FAKE_SIMULATE_NEW_MENU": "1", "GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS": "0.1",
+            "GEMINI_APP_MAX_POOL_BUSY_RETRIES": "1"})
+        p = subprocess.run([str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
+                            "--timeout", "1", "--poll", "0.5"], env=env, capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(p.returncode, 13, p.stderr)
+        self.assertIn("pool_all_busy", p.stderr)
+        sends = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(sends), 2, sends)
+        self.assertTrue(all(cid in r["excluded_convs"] for r in sends))
+
+    def test_followup_does_not_wait_or_send_when_live_lease_exists(self):
+        cid = "sidebar.conversation.c_active_followup"
+        self.state_dir.mkdir()
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({"conversations": {
+            cid: {"mount_dir": str(self.parent_a), "status": "busy", "busy_pid": os.getpid(),
+                  "last_done": True, "turns": 1}
+        }}))
+        env = self._base_env(connected=[self.parent_a], extra={"GEMINI_APP_FOLLOWUP_READY_WAIT_SEC": "5"})
+        p = subprocess.run([str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
+                            "--conv-id", cid, "--timeout", "1"], env=env, capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(p.returncode, 18, p.stderr)
+        self.assertFalse(any(r["cmd"] in ("conv-status", "continue-conv") for r in self._read_logs()))
+
+    def test_prechecked_transient_busy_retries_without_new_menu(self):
+        cid = "sidebar.conversation.c_transient"
+        self.state_dir.mkdir()
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({"conversations": {
+            cid: {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0,
+                  "last_done": True, "last_outcome": "done", "turns": 1}
+        }}))
+        env = self._base_env(connected=[self.parent_a], extra={
+            "FAKE_CONV_STATUS_SEQ": json.dumps(["busy", "idle"]),
+            "FAKE_SIMULATE_NEW_MENU": "1", "GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS": "0.1",
+            "GEMINI_APP_RUN_RESERVE_SEC": "0"})
+        p = subprocess.run([str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
+                            "--timeout", "1", "--poll", "0.5"], env=env, capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        sends = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(sends), 2, sends)
+        self.assertIn(cid, sends[-1]["preferred_convs"])
+
+    def test_reserved_pool_status_and_explicit_expansion(self):
+        cid = "sidebar.conversation.c_reserved"
+        self.state_dir.mkdir()
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({"conversations": {
+            cid: {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0,
+                  "last_done": True, "last_outcome": "done", "turns": 1,
+                  "reserved_until": time.time() + 60}
+        }}))
+        env = self._base_env(connected=[self.parent_a], extra={"FAKE_SIMULATE_NEW_MENU": "1"})
+        pf = subprocess.run([str(CLI_BIN), "pool-free", "--dir", str(self.child_a), "--json"],
+                            env=env, capture_output=True, text=True)
+        self.assertEqual(pf.returncode, 1)
+        data = json.loads(pf.stdout)
+        self.assertEqual((data["free_count"], data["reserved_count"], data["total_for_mount"]), (0, 1, 1))
+        base = [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
+                "--timeout", "1", "--poll", "0.5"]
+        p = subprocess.run(base, env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 13, p.stderr)
+        self.assertIn("保留=1", p.stderr)
+        p = subprocess.run(base + ["--allow-folder-menu"], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        pool = json.loads((self.state_dir / "conv_pool.json").read_text())
+        self.assertIn(cid, pool["conversations"])
+        self.assertGreater(pool["conversations"][cid]["reserved_until"], time.time())
+
     def test_followup_same_conv_succeeds(self):
         """追问(--conv-id)校验健康后在同一对话发送追问并产出新 result.md。"""
         cid = "sidebar.conversation.c_fu001"
